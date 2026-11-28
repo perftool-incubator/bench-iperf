@@ -221,6 +221,8 @@ The newer state-machine knobs (also client-side) are:
 | `hunter-max-rate` | range high | cap for upward search |
 | `hunter-rate-tolerance` | 5 | allowed achieved-vs-requested TX rate gap, percent |
 | `hunter-runtime-tolerance` | 5 | allowed runtime deviation, percent |
+| `hunter-netdev` | `ifname` | egress interface for optional wire-side stats |
+| `hunter-ethtool-stats` | false | also sample numeric `ethtool -S` driver counters |
 
 #### How it works: phases and trial classification
 
@@ -337,10 +339,48 @@ scale out with multiple pod pairs.
 #### Per-queue send ceiling is pps-bound
 
 The fan-out sender paces each queue independently, so each `--udp-fanout` queue
-has its own ceiling of roughly **8.5 Mpps**. That is a packet-rate wall, not a
-bitrate wall: at 16 B it is about 3 Gbit/s per queue, at 1024 B about 70 Gbit/s.
-A hunt that sweeps bitrate at a small `--length` therefore reaches the queue
-wall **before** the network loss knee.
+has its own ceiling. That ceiling is a **packet-rate** wall, not a bitrate wall,
+and it is device- and host-dependent: on our test hosts we observed roughly
+8.5 Mpps per queue (about 3 Gbit/s at 16 B, about 70 Gbit/s at 1024 B), but the
+hunter does **not** assume that number. It measures the delivered rate on every
+trial and reports the wall it actually hit, so a different NIC or host simply
+produces a different measured ceiling. A hunt that sweeps bitrate at a small
+`--length` may reach the queue wall **before** the network loss knee.
+
+Delivered packet rates are derived from the iperf3 JSON, not from a constant:
+
+- `achieved_tx_pps` = `end.sum_sent.packets / end.sum_sent.seconds`
+- `achieved_rx_pps` = `end.sum_received.packets / end.sum_received.seconds`
+- per queue: `end.streams[].udp.packets / end.streams[].udp.seconds`, recorded
+  as `queues` on each trial and as `per_queue_pps` when a queue wall is hit
+- `netdev.wire_pps` (optional, see below) = per-interface `tx_packets` delta /
+  trial wall time
+
+The pacer warning's `tx_submissions`/`tx_full_events` are syscall counts, not
+packet counts. Each trial also records the sender-side accounting the iperf3
+fork exports: `tx_submissions` (send calls that carried data, one per GSO
+batch), `tx_full_events` (calls refused outright with ENOBUFS/EAGAIN), and
+`tx_short_bytes` (bytes a partially accepted GSO submission could not carry).
+All of these are userspace/kernel-interface counters, so they mean the same
+thing on any NIC.
+
+#### Optional wire-side (driver) stats
+
+iperf3 can only report what the kernel accepted; bytes dropped after acceptance
+(qdisc, driver ring, NIC) are invisible to it. The hunter can sample the
+**sender egress interface** as a diagnostic:
+
+- `--hunter-netdev <if>` (defaults to the run's `ifname`) selects the interface.
+- Standard netdev counters (`tx_packets`, `tx_bytes`, `tx_dropped`,
+  `tx_errors`) are read from sysfs before and after every trial.
+- `--hunter-ethtool-stats=true` additionally samples every numeric
+  `ethtool -S` counter (driver/device specific, only when present).
+
+The result is recorded as `netdev` on each trial in `hunter.json` (interface,
+counter deltas, and `wire_pps`). It never affects pass/fail classification: the
+counters differ by driver and device, and with GSO `tx_packets` counts segments
+(on loopback it also includes unrelated traffic). It exists so a run can be
+diagnosed when the submitted-vs-received gap does not explain a result.
 
 The hunter never credits a rate the sender did not deliver:
 
@@ -349,9 +389,10 @@ The hunter never credits a rate the sender did not deliver:
 - When iperf3 prints its `cannot sustain the requested rate` warning (asked,
   delivered, percent short, `socket-buffer-full events`, `submissions`), the
   trial is recorded as `queue_limited`, retried, and used as a **search
-  ceiling**: the hunter stops climbing, records `queue_limit` and
-  `queue_limit_advice` in `hunter.json`, and will not extend past it. At the
-  floor this aborts with a "generator is queue-limited" error.
+  ceiling**: the hunter stops climbing, records `queue_limit` (including the
+  measured TX pps) and `queue_limit_advice` in `hunter.json`, and will not
+  extend past it. At the floor this aborts with a "generator is queue-limited"
+  error.
 
 The warning is only emitted by the paced GSO path after 10s, so use a full
 duration long enough for it (final validation does; 8s search probes do not).

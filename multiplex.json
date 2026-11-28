@@ -49,7 +49,7 @@
         },
 	    "non-empty-string": {
 	        "description": "any non-empty string",
-	        "args": [ "ifname" ],
+	        "args": [ "ifname", "hunter-netdev" ],
 	        "vals": "^.+$"
         },
 	    "passthru": {
@@ -74,7 +74,7 @@
         },
         "hunter_boolean": {
             "description": "hunter boolean flags",
-            "args": [ "hunter-no-warmup" ],
+            "args": [ "hunter-no-warmup", "hunter-ethtool-stats" ],
             "vals": "^true$|^false$"
         }
     }

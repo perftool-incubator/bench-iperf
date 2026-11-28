@@ -116,6 +116,9 @@ def build_json(rate, runtime, mode, scenario):
                 "bytes": bytes_total,
                 "bits_per_second": achieved,
                 "packets": packets_sent,
+                "tx_submissions": packets_sent,
+                "tx_full_events": 0,
+                "tx_short_bytes": 0,
                 "sender": True,
             },
             "sum_received": {
@@ -179,6 +182,19 @@ def main():
             % (asked, delivered, 100.0 - (delivered / asked) * 100.0, 1234, 5678),
             file=sys.stderr,
         )
+    stats_dir = os.environ.get("MOCK_IPERF_NETDEV_STATS")
+    if stats_dir:
+        payload = build_json(rate, runtime, mode, scenario)
+        sent = payload["end"]["sum_sent"]
+        for name, value in (("tx_packets", sent["packets"]), ("tx_bytes", sent["bytes"])):
+            path = os.path.join(stats_dir, name)
+            try:
+                with open(path) as handle:
+                    current = int(handle.read().strip() or 0)
+            except (OSError, ValueError):
+                current = 0
+            with open(path, "w") as handle:
+                handle.write(str(int(current + value)))
     print(json.dumps(build_json(rate, runtime, mode, scenario)))
     return 0
 

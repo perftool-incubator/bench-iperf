@@ -25,6 +25,7 @@ import time
 SECONDS = 1.0
 UNIT_BPS = {"K": 10 ** 3, "M": 10 ** 6, "G": 10 ** 9, "T": 10 ** 12}
 SCHEMA = "bench-iperf-hunter/1"
+STANDARD_NETDEV_STATS = ("tx_packets", "tx_bytes", "tx_dropped", "tx_errors")
 
 QUEUE_WARNING_RE = re.compile(
     r"cannot sustain the requested rate \(asked ([0-9.]+) Gbit/sec, "
@@ -128,6 +129,72 @@ def parse_queue_warning(stderr):
     }
 
 
+class NetdevProbe(object):
+    """Optional sender-side wire accounting from the netdev the packets use.
+
+    iperf3 can only report what the kernel accepted.  Bytes that are dropped
+    after acceptance (qdisc, driver ring, NIC) are only visible in per-interface
+    counters, and the meaning of those counters is driver/device specific.  This
+    probe is therefore diagnostic only: it never changes a trial's
+    classification.  Standard netdev statistics are read from sysfs; with
+    --ethtool-stats any numeric `ethtool -S` counter is also sampled.
+    """
+
+    def __init__(self, interface, stats_root="/sys/class/net", ethtool=False):
+        self.interface = interface
+        self.stats_root = stats_root
+        self.ethtool = ethtool
+
+    def _stats_dir(self):
+        if not self.interface:
+            return None
+        path = os.path.join(self.stats_root, self.interface, "statistics")
+        return path if os.path.isdir(path) else None
+
+    def snapshot(self):
+        stats_dir = self._stats_dir()
+        if stats_dir is None:
+            return None
+        values = {}
+        for name in STANDARD_NETDEV_STATS:
+            try:
+                with open(os.path.join(stats_dir, name)) as handle:
+                    values[name] = int(handle.read().strip())
+            except (OSError, ValueError):
+                continue
+        if self.ethtool:
+            try:
+                completed = subprocess.run(
+                    ["ethtool", "-S", self.interface],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                )
+            except (OSError, subprocess.SubprocessError):
+                completed = None
+            if completed is not None and completed.returncode == 0:
+                for line in completed.stdout.decode("utf-8", "replace").splitlines():
+                    if ":" not in line:
+                        continue
+                    key, value = line.split(":", 1)
+                    key = key.strip()
+                    try:
+                        values["ethtool:" + key] = int(value.strip())
+                    except ValueError:
+                        continue
+        return values
+
+    @staticmethod
+    def delta(before, after):
+        if not before or not after:
+            return None
+        return {
+            key: after[key] - before[key]
+            for key in after
+            if key in before and after[key] >= before[key]
+        }
+
+
 def number(value):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -162,6 +229,25 @@ def extract_metrics(data):
     runtime = number(sent.get("seconds"))
     if runtime is None:
         runtime = number(received.get("seconds"))
+    tx_packets = number(sent.get("packets"))
+    rx_packets = number(received.get("packets"))
+    queues = []
+    for stream in (end.get("streams") or []):
+        udp = stream.get("udp") if isinstance(stream, dict) else None
+        if not isinstance(udp, dict):
+            continue
+        packets = number(udp.get("packets"))
+        seconds = number(udp.get("seconds"))
+        if packets is None or not seconds:
+            continue
+        queues.append(
+            {
+                "socket": udp.get("socket"),
+                "packets": packets,
+                "pps": packets / seconds,
+                "bits_per_second": number(udp.get("bits_per_second")),
+            }
+        )
     return {
         "achieved_tx_bps": tx_bps,
         "achieved_rx_bps": rx_bps,
@@ -169,6 +255,12 @@ def extract_metrics(data):
         "packets": packets,
         "lost_packets": lost_packets,
         "runtime": runtime,
+        "tx_packets": tx_packets,
+        "rx_packets": rx_packets,
+        "queues": queues,
+        "tx_submissions": number(sent.get("tx_submissions")),
+        "tx_full_events": number(sent.get("tx_full_events")),
+        "tx_short_bytes": number(sent.get("tx_short_bytes")),
         "error": data.get("error"),
     }
 
@@ -227,6 +319,11 @@ class TrialRunner(object):
         self.config = config
         self.result_file = result_file
         self.counter = 0
+        self.netdev = NetdevProbe(
+            config.get("netdev"),
+            stats_root=config.get("netdev_stats_root", "/sys/class/net"),
+            ethtool=config.get("ethtool_stats", False),
+        )
 
     def run(self, rate_bps, runtime, phase, attempt):
         """Execute one iperf3 trial and return a structured record."""
@@ -237,6 +334,7 @@ class TrialRunner(object):
         command = strip_format_option(command)
         command += " --bitrate " + render_rate(rate_bps)
         timeout = max(int(runtime) + self.config["trial_timeout_grace"], int(runtime) * 2)
+        netdev_before = self.netdev.snapshot()
         started = time.time()
         timed_out = False
         returncode = None
@@ -260,6 +358,7 @@ class TrialRunner(object):
             if expired.stderr:
                 stderr = expired.stderr.decode("utf-8", "replace")
         elapsed = time.time() - started
+        netdev_delta = NetdevProbe.delta(netdev_before, self.netdev.snapshot())
 
         json_name = f"iperf-trial-{number_}.json"
         log_name = f"iperf-trial-{number_}.log"
@@ -303,11 +402,36 @@ class TrialRunner(object):
             "loss_percent": metrics.get("lost_percent"),
             "packets": metrics.get("packets"),
             "lost_packets": metrics.get("lost_packets"),
+            "achieved_tx_pps": (
+                metrics["tx_packets"] / metrics["runtime"]
+                if metrics.get("tx_packets") is not None and metrics.get("runtime")
+                else None
+            ),
+            "achieved_rx_pps": (
+                metrics["rx_packets"] / metrics["runtime"]
+                if metrics.get("rx_packets") is not None and metrics.get("runtime")
+                else None
+            ),
+            "queues": metrics.get("queues") or [],
+            "tx_submissions": metrics.get("tx_submissions"),
+            "tx_full_events": metrics.get("tx_full_events"),
+            "tx_short_bytes": metrics.get("tx_short_bytes"),
             "json_file": json_name if parsed is not None else None,
             "log_file": log_name,
         }
+        if netdev_delta is not None:
+            wire_pps = None
+            if "tx_packets" in netdev_delta and elapsed > 0:
+                wire_pps = netdev_delta["tx_packets"] / elapsed
+            record["netdev"] = {
+                "interface": self.config.get("netdev"),
+                "stats": netdev_delta,
+                "wire_pps": wire_pps,
+            }
         queue_limit = parse_queue_warning(stderr)
         if queue_limit is not None:
+            queue_limit["measured_tx_pps"] = record["achieved_tx_pps"]
+            queue_limit["per_queue_pps"] = [q["pps"] for q in record["queues"]]
             record["queue_limited"] = True
             record["queue_limit"] = queue_limit
         classification, reason = self.classify(record, timed_out, parsed)
@@ -402,14 +526,20 @@ class Hunter(object):
                 self.queue_limit = dict(limit)
                 log(
                     "QUEUE-LIMIT: the sender hit its per-queue send ceiling at "
-                    "%s (asked %.2f Gbit/sec, delivered %.2f Gbit/sec, %.0f%% "
-                    "short). The ceiling is pps-bound, so more --udp-fanout "
-                    "queues or a larger --length are needed to hunt the network "
+                    "%s (asked %.2f Gbit/sec, delivered %.2f Gbit/sec at %s "
+                    "Mpps, %.0f%% short). The ceiling is pps-bound on this host/"
+                    "device, so more --udp-fanout queues or a larger --length "
+                    "are needed to hunt the network "
                     "loss knee beyond it."
                     % (
                         render_human_rate(trial["requested_rate"]),
                         limit["asked_gbps"],
                         limit["delivered_gbps"],
+                        (
+                            "%.2f" % (limit["measured_tx_pps"] / 1e6)
+                            if limit.get("measured_tx_pps")
+                            else "unknown"
+                        ),
                         limit["short_percent"],
                     )
                 )
@@ -638,6 +768,11 @@ def build_parser():
                         help="trial runtime tolerance in percent")
     parser.add_argument("--final-validation-passes", type=int, default=1)
     parser.add_argument("--trial-timeout-grace", type=int, default=30)
+    parser.add_argument("--netdev", default=None,
+                        help="sender egress interface for optional wire-side stats")
+    parser.add_argument("--netdev-stats-root", default="/sys/class/net")
+    parser.add_argument("--ethtool-stats", action="store_true",
+                        help="also sample numeric driver counters via ethtool -S")
     parser.add_argument("--state-file", default="hunter.json")
     parser.add_argument("--result-file", default="iperf-client-result.txt")
     return parser
@@ -669,6 +804,9 @@ def main():
             "runtime_tolerance": args.runtime_tolerance,
             "final_validation_passes": args.final_validation_passes,
             "trial_timeout_grace": args.trial_timeout_grace,
+            "netdev": args.netdev,
+            "netdev_stats_root": args.netdev_stats_root,
+            "ethtool_stats": args.ethtool_stats,
             "state_file": args.state_file,
             "result_file": args.result_file,
             "defaults": {

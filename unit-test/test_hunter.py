@@ -45,7 +45,9 @@ class HunterTest(unittest.TestCase):
         with open(self.scenario_path, "w") as handle:
             json.dump(values, handle)
 
-    def run_hunter(self, *extra, range_="8G-16G", expect_success=True):
+    def run_hunter(
+        self, *extra, range_="8G-16G", expect_success=True, netdev=None, netdev_stats_root=None
+    ):
         command = [
             sys.executable,
             str(HUNTER),
@@ -59,9 +61,17 @@ class HunterTest(unittest.TestCase):
             "8",
             *extra,
         ]
+        if netdev:
+            command.extend(["--netdev", netdev])
+        if netdev_stats_root:
+            command.extend(["--netdev-stats-root", netdev_stats_root])
         environment = dict(os.environ)
         environment["MOCK_IPERF_SCENARIO"] = self.scenario_path
         environment["MOCK_IPERF_STATE"] = self.state_dir
+        if netdev and netdev_stats_root:
+            environment["MOCK_IPERF_NETDEV_STATS"] = os.path.join(
+                netdev_stats_root, netdev, "statistics"
+            )
         completed = subprocess.run(
             command,
             cwd=self.workdir,
@@ -236,6 +246,60 @@ class HunterTest(unittest.TestCase):
         self.assertEqual(state["status"], "aborted")
         self.assertIn("queue-limited", state["abort_reason"])
         self.assertIn("--udp-fanout", state["abort_reason"])
+
+    def test_netdev_probe_reads_sysfs_and_computes_delta(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("iperf_hunter", HUNTER)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        stats = os.path.join(self.workdir, "sys", "eth9", "statistics")
+        os.makedirs(stats)
+        for name, value in (("tx_packets", 100), ("tx_bytes", 1000), ("tx_dropped", 0)):
+            with open(os.path.join(stats, name), "w") as handle:
+                handle.write(str(value))
+        probe = module.NetdevProbe("eth9", stats_root=os.path.join(self.workdir, "sys"))
+        before = probe.snapshot()
+        self.assertEqual(before["tx_packets"], 100)
+        with open(os.path.join(stats, "tx_packets"), "w") as handle:
+            handle.write("250")
+        after = probe.snapshot()
+        self.assertEqual(
+            module.NetdevProbe.delta(before, after),
+            {"tx_packets": 150, "tx_bytes": 0, "tx_dropped": 0},
+        )
+        missing = module.NetdevProbe(
+            "missing", stats_root=os.path.join(self.workdir, "sys")
+        )
+        self.assertIsNone(missing.snapshot())
+
+    def test_hunter_records_netdev_delta_end_to_end(self):
+        stats = os.path.join(self.workdir, "sys", "eth9", "statistics")
+        os.makedirs(stats)
+        for name in ("tx_packets", "tx_bytes", "tx_dropped", "tx_errors"):
+            with open(os.path.join(stats, name), "w") as handle:
+                handle.write("0")
+        self.scenario(threshold_bps=12e9)
+        self.run_hunter(
+            "--granularity", "50", range_="8G-16G",
+            netdev="eth9", netdev_stats_root=os.path.join(self.workdir, "sys"),
+        )
+        state = self.state()
+        self.assertEqual(state["status"], "success")
+        netdev = [t for t in state["trials"] if t.get("netdev")]
+        self.assertTrue(netdev)
+        self.assertEqual(netdev[0]["netdev"]["interface"], "eth9")
+        self.assertGreater(netdev[0]["netdev"]["stats"]["tx_packets"], 0)
+        self.assertGreater(netdev[0]["netdev"]["wire_pps"], 0)
+
+    def test_achieved_counters_are_recorded_from_json(self):
+        self.scenario(threshold_bps=12e9)
+        self.run_hunter("--granularity", "50")
+        state = self.state()
+        trial = [t for t in state["trials"] if t["classification"] == "pass"][0]
+        self.assertIsNotNone(trial["tx_submissions"])
+        self.assertEqual(trial["tx_full_events"], 0)
+        self.assertGreater(trial["achieved_tx_pps"], 0)
 
     def test_minimal_invocation_needs_no_new_parameters(self):
         self.scenario(threshold_bps=12e9)
