@@ -51,7 +51,8 @@ def pick_mode(scenario, rate, seen, runtime):
     if scenario.get("always_mode"):
         return scenario["always_mode"]
     for fault in scenario.get("faults", []):
-        if int(fault.get("rate", -1)) == rate and int(fault.get("occurrence", 1)) == seen and int(fault.get("runtime", runtime)) == runtime:
+        occurrence_matches = fault.get("occurrence") is None or int(fault["occurrence"]) == seen
+        if int(fault.get("rate", -1)) == rate and occurrence_matches and int(fault.get("runtime", runtime)) == runtime:
             return fault["mode"]
     thresholds = scenario.get("threshold_by_runtime", {})
     threshold = int(thresholds.get(str(runtime), scenario.get("threshold_bps", 0)))
@@ -70,6 +71,8 @@ def build_json(rate, runtime, mode, scenario):
         achieved = rate * 0.5
     elif mode == "short_runtime":
         seconds = runtime * 0.5
+    elif mode == "queue_limit":
+        achieved = rate * 0.6
     bytes_total = int(achieved * seconds / 8)
     packets = max(1, int(bytes_total / 1400)) if mode != "zero_rx" else 0
     if mode == "zero_rx":
@@ -164,6 +167,18 @@ def main():
     if mode == "rc_error":
         print("iperf3: error - simulated control-plane failure", file=sys.stderr)
         return 1
+    if mode == "queue_limit":
+        delivered = rate * 0.6 / 1e9
+        asked = rate / 1e9
+        print(
+            "iperf3: warning: stream 1 cannot sustain the requested rate "
+            "(asked %.2f Gbit/sec, achieving ~%.2f Gbit/sec, %.0f%% short; "
+            "%d socket-buffer-full events in %d submissions). This is a "
+            "host/NIC limit, not a pacing error; use a lower --bitrate or "
+            "more --udp-fanout queues."
+            % (asked, delivered, 100.0 - (delivered / asked) * 100.0, 1234, 5678),
+            file=sys.stderr,
+        )
     print(json.dumps(build_json(rate, runtime, mode, scenario)))
     return 0
 

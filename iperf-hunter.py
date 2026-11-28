@@ -26,14 +26,11 @@ SECONDS = 1.0
 UNIT_BPS = {"K": 10 ** 3, "M": 10 ** 6, "G": 10 ** 9, "T": 10 ** 12}
 SCHEMA = "bench-iperf-hunter/1"
 
-RETRY_MODES = {
-    "timeout",
-    "control-failure",
-    "missing-statistics",
-    "achieved-rate-out-of-tolerance",
-    "runtime-out-of-tolerance",
-    "total-receive-failure",
-}
+QUEUE_WARNING_RE = re.compile(
+    r"cannot sustain the requested rate \(asked ([0-9.]+) Gbit/sec, "
+    r"achieving ~([0-9.]+) Gbit/sec, ([0-9.]+)% short; "
+    r"(\d+) socket-buffer-full events in (\d+) submissions\)"
+)
 
 
 class HunterError(Exception):
@@ -108,6 +105,27 @@ def load_json(text):
         return json.loads(text)
     except (ValueError, TypeError):
         return None
+
+
+def parse_queue_warning(stderr):
+    """Detect the fan-out pacer's cannot-sustain warning.
+
+    The pacer emits this once per stream after 10s when the bytes actually
+    submitted fall below 90% of its own schedule (iperf commit 8bb46cb), along
+    with the NIC-independent tx_full_events/tx_submissions counters (0c8e375).
+    It is the authoritative "requested rate was not applied" signal, so the
+    hunter must never call such a trial a pass.
+    """
+    match = QUEUE_WARNING_RE.search(stderr or "")
+    if not match:
+        return None
+    return {
+        "asked_gbps": float(match.group(1)),
+        "delivered_gbps": float(match.group(2)),
+        "short_percent": float(match.group(3)),
+        "tx_full_events": int(match.group(4)),
+        "tx_submissions": int(match.group(5)),
+    }
 
 
 def number(value):
@@ -288,6 +306,10 @@ class TrialRunner(object):
             "json_file": json_name if parsed is not None else None,
             "log_file": log_name,
         }
+        queue_limit = parse_queue_warning(stderr)
+        if queue_limit is not None:
+            record["queue_limited"] = True
+            record["queue_limit"] = queue_limit
         classification, reason = self.classify(record, timed_out, parsed)
         record["classification"] = classification
         record["reason"] = reason
@@ -306,6 +328,20 @@ class TrialRunner(object):
             return "retry", "iperf3 reported an error"
         if metrics.get("achieved_tx_bps") is None:
             return "retry", "missing-statistics"
+        if record.get("queue_limited"):
+            limit = record["queue_limit"]
+            return (
+                "retry",
+                "queue-limited (asked %.2f Gbit/sec, delivered %.2f Gbit/sec, "
+                "%.0f%% short; %d socket-buffer-full events in %d submissions)"
+                % (
+                    limit["asked_gbps"],
+                    limit["delivered_gbps"],
+                    limit["short_percent"],
+                    limit["tx_full_events"],
+                    limit["tx_submissions"],
+                ),
+            )
         requested = record["requested_rate"]
         deviation = abs(metrics["achieved_tx_bps"] - requested) / requested * 100.0
         if deviation > config["rate_tolerance"]:
@@ -345,6 +381,7 @@ class Hunter(object):
         self.selection_reason = None
         self.passes = {}
         self.pruned = []
+        self.queue_limit = None
 
     def record(self, trial):
         self.trials.append(trial)
@@ -359,6 +396,23 @@ class Hunter(object):
                 trial["reason"],
             )
         )
+        if trial.get("queue_limited"):
+            limit = trial["queue_limit"]
+            if self.queue_limit is None:
+                self.queue_limit = dict(limit)
+                log(
+                    "QUEUE-LIMIT: the sender hit its per-queue send ceiling at "
+                    "%s (asked %.2f Gbit/sec, delivered %.2f Gbit/sec, %.0f%% "
+                    "short). The ceiling is pps-bound, so more --udp-fanout "
+                    "queues or a larger --length are needed to hunt the network "
+                    "loss knee beyond it."
+                    % (
+                        render_human_rate(trial["requested_rate"]),
+                        limit["asked_gbps"],
+                        limit["delivered_gbps"],
+                        limit["short_percent"],
+                    )
+                )
 
     def abort(self, reason):
         self.status = "aborted"
@@ -409,6 +463,19 @@ class Hunter(object):
 
         bootstrap = self.trial_with_retries(floor, config["search_time"], "bootstrap")
         if bootstrap["classification"] != "pass":
+            if bootstrap.get("queue_limited"):
+                limit = bootstrap["queue_limit"]
+                self.abort(
+                    "generator is queue-limited at the %.0f bps floor (asked "
+                    "%.2f Gbit/sec, delivered %.2f Gbit/sec, %.0f%% short): "
+                    "increase --udp-fanout or --length, or lower the range"
+                    % (
+                        floor,
+                        limit["asked_gbps"],
+                        limit["delivered_gbps"],
+                        limit["short_percent"],
+                    )
+                )
             if "achieved-rate-out-of-tolerance" in bootstrap["reason"]:
                 self.abort(
                     "generator cannot reach the %.0f bps floor (%s); raise "
@@ -524,6 +591,14 @@ class Hunter(object):
             "trials": self.trials,
             "false_positive_rates_pruned": self.pruned,
         }
+        if self.queue_limit is not None:
+            state["queue_limit"] = self.queue_limit
+            state["queue_limit_advice"] = (
+                "Sender per-queue ceiling reached; it is pps-bound (~8.5 Mpps), "
+                "not bitrate-bound. At small --length the queue wall arrives "
+                "before the network loss knee. Increase --udp-fanout (or "
+                "--length) and re-hunt to find the real network ceiling."
+            )
         if self.selected is not None:
             selected_trial = None
             for trial in reversed(self.trials):

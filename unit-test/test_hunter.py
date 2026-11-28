@@ -208,6 +208,35 @@ class HunterTest(unittest.TestCase):
         self.assertIn(40e9, rates)
         self.assertEqual(state["selected_rate"], 40e9)
 
+    def test_queue_limit_is_a_ceiling_not_a_pass(self):
+        # Loss never fails here; only the sender's queue wall stops the climb.
+        self.scenario(
+            threshold_bps=100e9,
+            faults=[{"rate": 8e9, "mode": "queue_limit"}],
+        )
+        self.run_hunter("--max-rate", "32G", "--granularity", "20", range_="1G-8G")
+        state = self.state()
+        self.assertEqual(state["status"], "success")
+        self.assertLess(state["selected_rate"], 8e9)
+        walled = [t for t in state["trials"] if t["requested_rate"] == 8e9]
+        self.assertTrue(walled)
+        self.assertTrue(all(t["classification"] != "pass" for t in walled))
+        self.assertTrue(all("queue-limited" in t["reason"] for t in walled))
+        self.assertIn("queue_limit", state)
+        self.assertEqual(state["queue_limit"]["tx_full_events"], 1234)
+        # Never extended past the wall even though --hunter-max-rate allowed it.
+        self.assertNotIn(16e9, {t["requested_rate"] for t in state["trials"]})
+        self.assertIn("queue_limit_advice", state)
+
+    def test_queue_limit_at_floor_aborts_with_generator_guidance(self):
+        self.scenario(always_mode="queue_limit")
+        code, _ = self.run_hunter(expect_success=False)
+        self.assertNotEqual(code, 0)
+        state = self.state()
+        self.assertEqual(state["status"], "aborted")
+        self.assertIn("queue-limited", state["abort_reason"])
+        self.assertIn("--udp-fanout", state["abort_reason"])
+
     def test_minimal_invocation_needs_no_new_parameters(self):
         self.scenario(threshold_bps=12e9)
         command = [

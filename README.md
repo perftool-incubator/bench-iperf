@@ -334,6 +334,35 @@ With `--udp-fanout`/GSO the sender-side limit is much higher. To hunt a real
 network ceiling, first lift the generator: larger `--length` (e.g. 1472, or jumbo), or
 scale out with multiple pod pairs.
 
+#### Per-queue send ceiling is pps-bound
+
+The fan-out sender paces each queue independently, so each `--udp-fanout` queue
+has its own ceiling of roughly **8.5 Mpps**. That is a packet-rate wall, not a
+bitrate wall: at 16 B it is about 3 Gbit/s per queue, at 1024 B about 70 Gbit/s.
+A hunt that sweeps bitrate at a small `--length` therefore reaches the queue
+wall **before** the network loss knee.
+
+The hunter never credits a rate the sender did not deliver:
+
+- An achieved TX rate more than `--hunter-rate-tolerance` from the request is
+  `retry`, never `pass`, so a queue wall cannot be mistaken for a passing rate.
+- When iperf3 prints its `cannot sustain the requested rate` warning (asked,
+  delivered, percent short, `socket-buffer-full events`, `submissions`), the
+  trial is recorded as `queue_limited`, retried, and used as a **search
+  ceiling**: the hunter stops climbing, records `queue_limit` and
+  `queue_limit_advice` in `hunter.json`, and will not extend past it. At the
+  floor this aborts with a "generator is queue-limited" error.
+
+The warning is only emitted by the paced GSO path after 10s, so use a full
+duration long enough for it (final validation does; 8s search probes do not).
+The delivered-vs-requested tolerance check above applies to every trial whether
+or not the warning fires.
+
+To hunt the real network ceiling at small datagram sizes, raise `--udp-fanout`
+(more queues) or `--length` (more bytes per packet) and re-hunt. The reported
+rate is always the highest **validated, delivered** rate, never the requested
+rate.
+
 #### Caveat: single stream only (no `-P` / `nthreads`)
 
 Hunter mode does **not** support multiple parallel streams. With `nthreads > 1`
