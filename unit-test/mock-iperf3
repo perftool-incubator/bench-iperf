@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Deterministic stand-in for iperf3 used by the drop-hunter tests.
+
+Reads a JSON scenario from $MOCK_IPERF_SCENARIO and counts per-rate
+invocations in $MOCK_IPERF_STATE so tests can inject faults on the Nth trial
+of a given rate.  Emits iperf3-shaped JSON on stdout.
+"""
+
+import json
+import os
+import sys
+import time
+
+
+def parse_args(argv):
+    parsed = {"runtime": 10, "bitrate": 0}
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg in ("-t", "--time"):
+            parsed["runtime"] = int(argv[index + 1])
+            index += 2
+            continue
+        if arg.startswith("--time="):
+            parsed["runtime"] = int(arg.split("=", 1)[1])
+        elif arg.startswith("-t") and arg[2:].isdigit():
+            parsed["runtime"] = int(arg[2:])
+        elif arg == "--bitrate":
+            parsed["bitrate"] = int(float(argv[index + 1]))
+            index += 2
+            continue
+        elif arg.startswith("--bitrate="):
+            parsed["bitrate"] = int(float(arg.split("=", 1)[1]))
+        index += 1
+    return parsed
+
+
+def occurrence(state_dir, rate):
+    path = os.path.join(state_dir, f"occ-{rate}.txt")
+    count = 0
+    if os.path.exists(path):
+        with open(path) as handle:
+            count = int(handle.read().strip() or 0)
+    count += 1
+    with open(path, "w") as handle:
+        handle.write(str(count))
+    return count
+
+
+def pick_mode(scenario, rate, seen, runtime):
+    if scenario.get("always_mode"):
+        return scenario["always_mode"]
+    for fault in scenario.get("faults", []):
+        if int(fault.get("rate", -1)) == rate and int(fault.get("occurrence", 1)) == seen and int(fault.get("runtime", runtime)) == runtime:
+            return fault["mode"]
+    thresholds = scenario.get("threshold_by_runtime", {})
+    threshold = int(thresholds.get(str(runtime), scenario.get("threshold_bps", 0)))
+    if rate <= threshold:
+        return "pass"
+    return "fail"
+
+
+def build_json(rate, runtime, mode, scenario):
+    loss = 0.0
+    achieved = float(rate)
+    seconds = float(runtime)
+    if mode == "fail":
+        loss = float(scenario.get("loss_above_threshold", 5.0))
+    elif mode == "low_tx":
+        achieved = rate * 0.5
+    elif mode == "short_runtime":
+        seconds = runtime * 0.5
+    bytes_total = int(achieved * seconds / 8)
+    packets = max(1, int(bytes_total / 1400)) if mode != "zero_rx" else 0
+    if mode == "zero_rx":
+        bytes_total = 0
+        packets_received = 0
+        packets_sent = runtime * 1000
+        lost = 0
+        loss = 0.0
+    else:
+        packets_received = packets
+        packets_sent = packets
+        lost = int(round(packets * loss / 100.0))
+        packets_received = max(0, packets - lost)
+    intervals = []
+    for second in range(min(runtime, 5)):
+        intervals.append(
+            {
+                "streams": [
+                    {
+                        "socket": 5,
+                        "start": float(second),
+                        "end": float(second + 1),
+                        "seconds": 1.0,
+                        "bytes": int(achieved / 8),
+                        "bits_per_second": achieved,
+                        "packets": int(packets / max(1, min(runtime, 5))),
+                        "omitted": False,
+                        "sender": True,
+                    }
+                ]
+            }
+        )
+    return {
+        "start": {"connected": [{"local_host": "mock", "remote_host": "mock"}]},
+        "intervals": intervals,
+        "end": {
+            "sum_sent": {
+                "start": 0.0,
+                "end": seconds,
+                "seconds": seconds,
+                "bytes": bytes_total,
+                "bits_per_second": achieved,
+                "packets": packets_sent,
+                "sender": True,
+            },
+            "sum_received": {
+                "start": 0.0,
+                "end": seconds,
+                "seconds": seconds,
+                "bytes": bytes_total,
+                "bits_per_second": achieved,
+                "lost_packets": lost,
+                "packets": packets_received,
+                "lost_percent": loss,
+                "sender": False,
+            },
+            "sum": {
+                "start": 0.0,
+                "end": seconds,
+                "seconds": seconds,
+                "bytes": bytes_total,
+                "bits_per_second": achieved,
+                "lost_packets": lost,
+                "packets": packets_received,
+                "lost_percent": loss,
+            },
+        },
+    }
+
+
+def main():
+    scenario_path = os.environ.get("MOCK_IPERF_SCENARIO")
+    state_dir = os.environ.get("MOCK_IPERF_STATE")
+    if not scenario_path or not state_dir:
+        print("mock-iperf3: set MOCK_IPERF_SCENARIO and MOCK_IPERF_STATE", file=sys.stderr)
+        return 2
+    with open(scenario_path) as handle:
+        scenario = json.load(handle)
+    args = parse_args(sys.argv[1:])
+    rate = args["bitrate"]
+    runtime = args["runtime"]
+    seen = occurrence(state_dir, rate)
+    mode = pick_mode(scenario, rate, seen, runtime)
+    with open(os.path.join(state_dir, "calls.jsonl"), "a") as handle:
+        handle.write(json.dumps({"rate": rate, "runtime": runtime, "mode": mode}) + "\n")
+    if mode == "timeout":
+        time.sleep(runtime + 5)
+        return 0
+    if mode == "missing_json":
+        print("this is not json")
+        return 0
+    if mode == "rc_error":
+        print("iperf3: error - simulated control-plane failure", file=sys.stderr)
+        return 1
+    print(json.dumps(build_json(rate, runtime, mode, scenario)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

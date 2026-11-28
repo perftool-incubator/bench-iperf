@@ -10,7 +10,7 @@ See the [crucible-examples iperf documentation](https://github.com/perftool-incu
 - **Bidirectional traffic** - Simultaneous TX/RX measurement with `--bidir` flag
 - **Multi-process per pod** - IRQ load sharing across multiple iperf engines (rickshaw creates engines, `num-peers` coordinates port allocation)
 - **IRQ/CPU pinning** - Pin iperf engine and NIC interrupts to specific CPUs for consistent performance
-- **Hunter mode** - Automatically find the max bitrate under a loss threshold with `--bitrate-range` (fast short-probe search + full-duration confirm)
+- **Hunter mode** - Automatically find the max bitrate under a loss threshold with `--bitrate-range` (validation-driven binary search with retries and final validation)
 - **Protocol support** - TCP and UDP with automatic detection in post-processing
 - **UDP offload support** - Enable UDP GSO (sender) and GRO (receiver) with `gso`/`gro`, or both at once with `gsro`
 - **UDP fan-out** - Drive an aggregate UDP rate from N sender threads over one control connection (`udp-fanout`)
@@ -207,35 +207,60 @@ fixed `--bitrate`) plus a `--max-loss-pct` limit:
 > because the server runtime reads it, although post-processing can also detect
 > a hunt from multiple client trial markers.)
 
-#### How it works: two phases
+All hunt knobs are optional; the minimal invocation above needs none of them.
+The newer state-machine knobs (also client-side) are:
 
-Hunter mode runs in two phases to be fast without sacrificing a valid
-full-duration result:
+| Arg | Default | Purpose |
+|-----|---------|---------|
+| `hunter-warmup-time` | 10 | warmup trial runtime in seconds |
+| `hunter-no-warmup` | false | skip the warmup trial |
+| `hunter-max-retries` | 2 | retries per trial for inconclusive results |
+| `hunter-trial-gap` | 1 | seconds between retries |
+| `hunter-granularity` | 1 | search/final-validation step in percent |
+| `hunter-min-rate` | range low | nonzero floor that must pass |
+| `hunter-max-rate` | range high | cap for upward search |
+| `hunter-rate-tolerance` | 5 | allowed achieved-vs-requested TX rate gap, percent |
+| `hunter-runtime-tolerance` | 5 | allowed runtime deviation, percent |
 
-1. **Probe (search) phase** — a binary search over `bitrate-range` runs each
-   trial at a **short** duration (`hunt-probe-time`, default 8s) instead of the
-   full `time`. This is where the ~2–3× speedup comes from: the search spends
-   `log2(range)` short probes narrowing the rate, rather than
-   `log2(range)` full-duration runs. The search step count is fixed by the
-   range alone (each step halves the interval regardless of pass/fail).
+#### How it works: phases and trial classification
 
-2. **Confirm phase** — the found rate is re-run at the **full** `time` so the
-   post-processor has a genuine full-duration sample to publish. `hunt-confirm-attempts`
-   (K, default 1) controls how many full-duration confirm runs are allowed.
+`iperf-hunter.py` is an explicit trial state machine. Every iperf3 run is a
+trial, executed with `--json` and recorded in that trial's own artifact
+(`iperf-trial-N.json` / `iperf-trial-N.log`). The hunter never parses a
+cumulative human-readable log.
 
-Result lines are marked so the post-processor can tell the two phases apart:
+1. **Warmup** (optional, `hunter-warmup-time`, default 10s) — primes the
+   generator and receiver. Warmup loss is ignored for search decisions, but a
+   control/process failure or a total receive failure is still retried.
+2. **Search** — bootstrap a nonzero passing floor (abort with a catastrophic
+   receive error if the floor cannot pass), extend the upper bound upward while
+   it passes and `--hunter-max-rate` allows, then bisect at the short search
+   runtime (`hunt-probe-time`, default 8s) down to `--hunter-granularity`
+   (default 1%). A pass above a rate that later fails is removed as a
+   false positive.
+3. **Final validation** — the selected rate is re-run at the full `time`
+   (`hunt-confirm-attempts` passes). A failed validation steps down by the
+   granularity and revalidates; only a validated trial can be published.
 
-| Marker | Phase | Meaning |
-|--------|-------|---------|
-| `PROBE-OK:`   | probe   | short trial under the loss limit |
-| `PROBE-DROP:` | probe   | short trial over the loss limit |
-| `PASS:`       | confirm | full-duration run under the loss limit |
-| `FAIL:`       | confirm | full-duration run over the loss limit |
+Each trial is classified:
 
-The post-processor selects the **highest-bitrate `PASS`** as the winner, using
-the later trial when measured bitrates tie. Probe lines deliberately avoid the
-substring `PASS`, so they are never selected — only full-duration confirm runs
-can win.
+| Classification | Meaning |
+|----------------|---------|
+| `pass`         | valid runtime, TX rate within `--hunter-rate-tolerance`, loss within `--max-loss-pct` |
+| `fail`         | valid trial whose loss exceeds `--max-loss-pct` |
+| `retry`        | timeout, early exit, missing/invalid stats, achieved TX rate outside tolerance, runtime outside tolerance, or zero packets received |
+| `abort`        | repeated control-plane failure, repeated missing receiver data, or repeated total receive failure at the floor |
+
+Transient results are retried up to `--hunter-max-retries` (default 2) without
+moving the search bounds. Repeated catastrophic failures abort the hunt with a
+clear reason instead of ever reporting a low or zero rate.
+
+The hunter writes `hunter.json` with the full configuration and defaults, every
+trial (number, phase, requested/achieved rate, runtime, loss, classification,
+retry count, artifact filenames), and the selected trial plus the reason it was
+selected. The post-processor consumes `selected_trial_number` from
+`hunter.json`; there is no highest-historical-PASS heuristic and no fallback to
+the last trial.
 
 Every sequential hunt trial remains available as a CDM period. The selected trial
 is named `measurement`; other trials are named `hunt-trial-N`. Client and server
@@ -243,13 +268,11 @@ trials are paired by trial/test number and use the client's `BEGIN-TS-N` and
 `END-TS-N` timestamps, so benchmark metrics can be correlated with system metrics
 collected during any hunt trial.
 
-If **no** confirm run passes (every full-duration confirm exceeds
-`--max-loss-pct`), the post-processor **fails the sample** rather than publishing
-a result. It does *not* fall back to the over-threshold confirm — doing so would
-report a FAILED (over-loss) rate as if it were a valid measured throughput, which
-is especially likely with `hunt-confirm-attempts=1` where the single confirm is
-the only full-duration run. A failed sample is dropped from the aggregate; if
-every sample fails, revisit the range/`--max-loss-pct` or the generator ceiling.
+If the hunter cannot validate a rate (every candidate exceeds `--max-loss-pct`,
+or the floor fails catastrophically), it writes `status: "aborted"` in
+`hunter.json` and the post-processor **fails the sample** rather than publishing
+a result. A failed sample is dropped from the aggregate; if every sample fails,
+revisit the range/`--max-loss-pct` or the generator ceiling.
 
 #### Choosing `hunt-probe-time` (why 8s is a safe default)
 
@@ -259,11 +282,12 @@ design deliberately **decouples probe fidelity from result correctness**:
 - A probe's only job is to steer the binary search **direction** (does this rate
   lose or not). The search bounds tolerate an occasional wrong probe — the next
   step re-narrows around it.
-- The **confirm** re-runs the found rate at the **full** `time` and is the sole
-  authority for the published number. So a probe that is too optimistic (a short
-  run under-reporting sustained loss) does **not** publish a bad rate: the confirm
-  at that rate simply FAILs, and (see above) a failed confirm **fails the sample**
-  rather than publishing an over-threshold result.
+- The **final validation** re-runs the found rate at the **full** `time` and is
+  the sole authority for the published number. So a search trial that is too
+  optimistic (a short run under-reporting sustained loss) does **not** publish a
+  bad rate: final validation at that rate fails, the hunter steps down by the
+  granularity and revalidates, and if nothing validates the sample fails rather
+  than publishing an over-threshold result.
 
 `8s` is chosen as a floor above UDP steady-state: single-stream UDP needs a few
 seconds to ramp and fill buffers, so probes shorter than ~5s read transients, not
@@ -276,41 +300,38 @@ per-run output itself varies: multithreaded iperf3 (3.16+) single-stream UDP can
 swing run-to-run (different worker-thread/core placement) regardless of probe
 length, so a 30s probe is no more decisive than an 8s one. When the generator is
 that noisy, probe duration is the wrong lever — the search may land differently
-each run, but correctness is still protected: a bad rate FAILs its confirm and
-the sample fails rather than publishing. If you need repeatable hunt *values*,
+each run, but correctness is still protected: a bad rate fails final validation
+and the sample fails rather than publishing. If you need repeatable hunt *values*,
 stabilize the generator itself; lengthening the probe will not do it. The cost of
 leaving `hunt-probe-time` low is at worst a wasted confirm / failed sample, never
 a wrong published rate.
 
-#### Confirm attempts (K) and the K=1 default
+#### Final-validation passes (K) and the K=1 default
 
 - **`hunt-confirm-attempts=1` (default, recommended):** one full-duration
-  confirm at the found rate. Fast and deterministic.
-- **K>1 (bidirectional reclaim):** additional confirm runs bracket around the
-  found rate — climbing to reclaim headroom a noisy short-probe false-DROP may
-  have wrongly rejected, or stepping down from a false-PASS. This is only worth
-  its cost when hunting a **sharp, real loss cliff** where short probes are noisy
-  right at the edge.
+  validation at the found rate. Fast and deterministic.
+- **K>1:** repeat final validation at the same rate K times and require every
+  pass to succeed. Useful only where a single long run is noisy.
 
 > **Important — K must be 1 for multi-pair / scale-out runs.** Each pod pair
-> hunts independently. With K>1 the number of confirm runs is variable and
-> per-pair jitter can make different pairs select **different** confirm runs at
-> **non-overlapping** wall-clock windows. The benchmark's shared measurement
-> period is the intersection of all pairs' winning windows, so misaligned
-> winners collapse it to zero and the aggregate throughput reports **0**. With
-> K=1 every pair runs the same fixed probe count plus exactly one confirm, so all
-> winning windows coincide and aggregation is correct.
+> hunts independently. With K>1 the number of full-duration runs is variable and
+> per-pair jitter can make different pairs select **non-overlapping** wall-clock
+> windows. The benchmark's shared measurement period is the intersection of all
+> pairs' winning windows, so misaligned winners collapse it to zero and the
+> aggregate throughput reports **0**. With K=1 every pair runs exactly one
+> full-duration validation, so all winning windows coincide.
 
 #### Caveat: generator-bound ceilings
 
 Hunter mode keys off **loss**, and it assumes iperf3 can actually generate the
 requested rate. If the sender is CPU/pps-bound below the range (e.g. small
 `--length` single-stream UDP tops out near ~1 Gbps per core), *achieved* never
-reaches *requested*, loss never crosses the threshold, and the search simply
-climbs to the top of the range. The published metric is the true **achieved**
-receiver rate (not the requested `-b`), so it remains correct — but it reflects
-the **generator** limit, not a network loss boundary. To hunt a real network
-ceiling, first lift the generator: larger `--length` (e.g. 1472, or jumbo), or
+reaches *requested*. The hunter detects that: an achieved TX rate more than
+`--hunter-rate-tolerance` (default 5%) from the request is classified `retry`,
+not `pass`, so the search does not credit the generator ceiling as a passing
+rate. At the floor this aborts with a "generator cannot reach the floor" error.
+With `--udp-fanout`/GSO the sender-side limit is much higher. To hunt a real
+network ceiling, first lift the generator: larger `--length` (e.g. 1472, or jumbo), or
 scale out with multiple pod pairs.
 
 #### Caveat: single stream only (no `-P` / `nthreads`)

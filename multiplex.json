@@ -29,17 +29,17 @@
         },
         "positive_integer": {
             "description": "a whole number greater than 0",
-            "args": [ "length", "time", "omit", "num-peers", "nthreads", "hunt-probe-time", "hunt-confirm-attempts", "udp-fanout", "rx-affinity" ],
+            "args": [ "length", "time", "omit", "num-peers", "nthreads", "hunt-probe-time", "hunt-confirm-attempts", "hunter-warmup-time", "hunter-max-retries", "udp-fanout", "rx-affinity" ],
             "vals": "[1-9][0-9]*"
         },
         "bitrate": {
             "description": "number (can be 0) optionally followed by a letter",
-            "args": [ "bitrate" ],
+            "args": [ "bitrate", "hunter-min-rate", "hunter-max-rate" ],
             "vals": "[0-9]*[GMKgmk]*"
         },
         "positive_float": {
             "description": "any positive floating point value",
-            "args": [ "max-loss-pct" ],
+            "args": [ "max-loss-pct", "hunter-trial-gap", "hunter-granularity", "hunter-rate-tolerance", "hunter-runtime-tolerance" ],
             "vals": [ "^([1-9][0-9]*\\.?[0-9]*)|(0?\\.[0-9]+)|(0)$" ]
         },
         "host-or-ip": {
@@ -71,6 +71,11 @@
             "description": "comma-separated CPU numbers or ranges, one per fan-out worker",
             "args": [ "fanout-affinity" ],
             "vals": "^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$"
+        },
+        "hunter_boolean": {
+            "description": "hunter boolean flags",
+            "args": [ "hunter-no-warmup" ],
+            "vals": "^true$|^false$"
         }
     }
 }

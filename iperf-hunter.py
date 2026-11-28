@@ -1,0 +1,618 @@
+#!/usr/bin/env python3
+"""iperf drop hunter: validation-driven binary search for a passing UDP rate.
+
+This replaces the recursive shell hunter (see issue #74).  It runs iperf3 with
+--json, keeps one artifact per trial, classifies every trial as pass / fail /
+retry / abort, and writes a machine-readable hunter.json.  The post-processor
+selects exactly the trial recorded in hunter.json instead of guessing from a
+cumulative log.
+
+The hunter itself never parses human-readable iperf output.  It does append a
+human-compatible block per trial to iperf-client-result.txt because the
+post-processor/CDM layer still consumes that file (one period per trial, and
+the BEGIN-TS-N marker must stay aligned with the iperf3 server's test #N).
+That block is rendered from the trial JSON, never read back by the hunter.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+SECONDS = 1.0
+UNIT_BPS = {"K": 10 ** 3, "M": 10 ** 6, "G": 10 ** 9, "T": 10 ** 12}
+SCHEMA = "bench-iperf-hunter/1"
+
+RETRY_MODES = {
+    "timeout",
+    "control-failure",
+    "missing-statistics",
+    "achieved-rate-out-of-tolerance",
+    "runtime-out-of-tolerance",
+    "total-receive-failure",
+}
+
+
+class HunterError(Exception):
+    """Fatal hunter error (bad input, unwritable output, ...)."""
+
+
+def log(message):
+    print(message, flush=True)
+
+
+def parse_rate(text):
+    """Parse '9500M' / '1G' / '1000000000' into bits/sec."""
+    match = re.fullmatch(r"\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTkmgt]?)\s*", str(text))
+    if not match:
+        raise HunterError(f"invalid rate '{text}' (expected e.g. 9500M or 1G)")
+    value = float(match.group(1))
+    unit = match.group(2).upper()
+    if value <= 0:
+        raise HunterError(f"rate must be positive, got '{text}'")
+    return int(round(value * UNIT_BPS.get(unit, 1)))
+
+
+def render_rate(bps):
+    """Render bits/sec for --bitrate.  Plain bits/sec keeps every unit honest."""
+    return str(int(round(bps)))
+
+
+def render_human_rate(bps):
+    """Render bits/sec the way iperf3 renders a value: '<n> Gbits/sec'."""
+    for unit, scale in (("T", 10 ** 12), ("G", 10 ** 9), ("M", 10 ** 6), ("K", 10 ** 3)):
+        if bps >= scale:
+            return f"{bps / scale:.2f} {unit}bits/sec"
+    return f"{bps:.2f} bits/sec"
+
+
+def parse_range(text):
+    if "-" not in text:
+        raise HunterError(f"invalid bitrate range '{text}' (expected LOW-HIGH, e.g. 1G-10G)")
+    low, high = text.split("-", 1)
+    return parse_rate(low), parse_rate(high)
+
+
+def replace_time_option(command, seconds):
+    """Set the iperf3 -t/--time option to `seconds`."""
+    pattern = re.compile(r"(?:(?<=^)|(?<=\s))(-t|--time)(?:[=\s]+)([0-9]+)(?=\s|$)")
+    if pattern.search(command):
+        return pattern.sub(lambda m: f"{m.group(1)} {seconds}", command, count=1)
+    return command + f" -t {seconds}"
+
+
+def append_flag(command, flag):
+    if re.search(r"(?<!\S)" + re.escape(flag) + r"(?!\S)", command):
+        return command
+    return command + " " + flag
+
+
+def strip_format_option(command):
+    """Drop -f/--format: iperf3 ignores it under --json and warns about it."""
+    command = re.sub(r"(?<!\S)(--format|-f)\s+\S+", "", command)
+    return re.sub(r"\s+", " ", command).strip()
+
+
+def write_atomic(path, text):
+    temporary = path + ".tmp"
+    with open(temporary, "w") as handle:
+        handle.write(text)
+    os.replace(temporary, path)
+
+
+def load_json(text):
+    try:
+        return json.loads(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def extract_metrics(data):
+    """Pull the fields the state machine needs out of iperf3 JSON."""
+    if not isinstance(data, dict):
+        return {}
+    end = data.get("end") or {}
+    sent = end.get("sum_sent")
+    received = end.get("sum_received")
+    legacy = end.get("sum") or {}
+    if not isinstance(sent, dict):
+        sent = {}
+    if not isinstance(received, dict):
+        received = {}
+    tx_bps = number(sent.get("bits_per_second"))
+    if tx_bps is None:
+        tx_bps = number(legacy.get("bits_per_second"))
+    rx_bps = number(received.get("bits_per_second"))
+    lost_percent = number(received.get("lost_percent"))
+    if lost_percent is None:
+        lost_percent = number(legacy.get("lost_percent"))
+    packets = number(received.get("packets"))
+    if packets is None:
+        packets = number(legacy.get("packets"))
+    lost_packets = number(received.get("lost_packets"))
+    if lost_packets is None:
+        lost_packets = number(legacy.get("lost_packets"))
+    runtime = number(sent.get("seconds"))
+    if runtime is None:
+        runtime = number(received.get("seconds"))
+    return {
+        "achieved_tx_bps": tx_bps,
+        "achieved_rx_bps": rx_bps,
+        "lost_percent": lost_percent,
+        "packets": packets,
+        "lost_packets": lost_packets,
+        "runtime": runtime,
+        "error": data.get("error"),
+    }
+
+
+def render_intervals(data):
+    """Render a human-compatible interval table from trial JSON.
+
+    The post-processor still reads this text to build CDM time series.  It is
+    produced from JSON, so a formatting change in iperf3 cannot break the
+    hunter's decisions.
+    """
+    end = data.get("end") if isinstance(data, dict) else None
+    intervals = data.get("intervals") if isinstance(data, dict) else None
+    if not intervals:
+        intervals = (end or {}).get("intervals") or []
+    lines = [
+        "[ ID] Interval           Transfer     Bitrate         Jitter    "
+        "Lost/Total Datagrams\n"
+    ]
+    for interval in intervals:
+        if not isinstance(interval, dict) or interval.get("omitted"):
+            continue
+        streams = interval.get("streams") or []
+        if not streams:
+            summary = interval.get("sum")
+            streams = [summary] if isinstance(summary, dict) else []
+        for stream in streams:
+            if not isinstance(stream, dict) or stream.get("omitted"):
+                continue
+            start = number(stream.get("start"))
+            stop = number(stream.get("end"))
+            bps = number(stream.get("bits_per_second"))
+            byte_count = number(stream.get("bytes"))
+            packets = number(stream.get("packets"))
+            if None in (start, stop, bps):
+                continue
+            socket = stream.get("socket", 1)
+            transferred = "%.2f MBytes" % ((byte_count or 0.0) / 1e6)
+            datagrams = "" if packets is None else "  %d" % int(packets)
+            lines.append(
+                "[%3d] %.2f-%.2f   sec  %15s  %15s%s\n"
+                % (
+                    int(socket),
+                    start,
+                    stop,
+                    transferred,
+                    render_human_rate(bps),
+                    datagrams,
+                )
+            )
+    return "".join(lines)
+
+
+class TrialRunner(object):
+    def __init__(self, config, result_file):
+        self.config = config
+        self.result_file = result_file
+        self.counter = 0
+
+    def run(self, rate_bps, runtime, phase, attempt):
+        """Execute one iperf3 trial and return a structured record."""
+        self.counter += 1
+        number_ = self.counter
+        command = replace_time_option(self.config["base_cmd"], int(runtime))
+        command = append_flag(command, "--json")
+        command = strip_format_option(command)
+        command += " --bitrate " + render_rate(rate_bps)
+        timeout = max(int(runtime) + self.config["trial_timeout_grace"], int(runtime) * 2)
+        started = time.time()
+        timed_out = False
+        returncode = None
+        stdout = ""
+        stderr = ""
+        try:
+            completed = subprocess.run(
+                command,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout,
+            )
+            returncode = completed.returncode
+            stdout = completed.stdout.decode("utf-8", "replace")
+            stderr = completed.stderr.decode("utf-8", "replace")
+        except subprocess.TimeoutExpired as expired:
+            timed_out = True
+            if expired.stdout:
+                stdout = expired.stdout.decode("utf-8", "replace")
+            if expired.stderr:
+                stderr = expired.stderr.decode("utf-8", "replace")
+        elapsed = time.time() - started
+
+        json_name = f"iperf-trial-{number_}.json"
+        log_name = f"iperf-trial-{number_}.log"
+        parsed = load_json(stdout)
+        metrics = extract_metrics(parsed)
+
+        log_text = f"# command: {command}\n# exit: {returncode}\n"
+        if timed_out:
+            log_text += f"# TIMEOUT after {timeout}s\n"
+        if metrics.get("error"):
+            log_text += f"# iperf error: {metrics['error']}\n"
+        log_text += render_intervals(parsed) if parsed else ""
+        log_text += stderr
+        write_atomic(log_name, log_text)
+        if parsed is not None:
+            write_atomic(json_name, json.dumps(parsed, indent=2) + "\n")
+
+        # Keep the cumulative log for the post-processor / CDM periods.  The
+        # trial number must equal the iperf3 server's test #N.
+        block = f"BEGIN-TS-{number_} {time.time():.6f}\n"
+        block += render_intervals(parsed) if parsed else stdout
+        block += stderr
+        block += f"END-TS-{number_} {time.time():.6f}\n"
+        with open(self.result_file, "a") as handle:
+            if handle.tell() == 0:
+                handle.write("HUNTING begin:\n")
+            handle.write(block)
+
+        record = {
+            "number": number_,
+            "phase": phase,
+            "attempt": attempt,
+            "requested_rate": int(rate_bps),
+            "requested_runtime": int(runtime),
+            "elapsed": round(elapsed, 3),
+            "exit_status": returncode,
+            "timed_out": timed_out,
+            "achieved_tx_rate": metrics.get("achieved_tx_bps"),
+            "achieved_rx_rate": metrics.get("achieved_rx_bps"),
+            "runtime": metrics.get("runtime"),
+            "loss_percent": metrics.get("lost_percent"),
+            "packets": metrics.get("packets"),
+            "lost_packets": metrics.get("lost_packets"),
+            "json_file": json_name if parsed is not None else None,
+            "log_file": log_name,
+        }
+        classification, reason = self.classify(record, timed_out, parsed)
+        record["classification"] = classification
+        record["reason"] = reason
+        return record
+
+    def classify(self, record, timed_out, parsed):
+        config = self.config
+        if timed_out:
+            return "retry", "timeout"
+        if record["exit_status"] != 0:
+            return "retry", f"iperf3 exited {record['exit_status']}"
+        if parsed is None:
+            return "retry", "missing-statistics"
+        metrics = extract_metrics(parsed)
+        if metrics.get("error"):
+            return "retry", "iperf3 reported an error"
+        if metrics.get("achieved_tx_bps") is None:
+            return "retry", "missing-statistics"
+        requested = record["requested_rate"]
+        deviation = abs(metrics["achieved_tx_bps"] - requested) / requested * 100.0
+        if deviation > config["rate_tolerance"]:
+            return (
+                "retry",
+                "achieved-rate-out-of-tolerance (requested %s, achieved %s)"
+                % (render_human_rate(requested), render_human_rate(metrics["achieved_tx_bps"])),
+            )
+        runtime = metrics.get("runtime")
+        if runtime is None or abs(runtime - record["requested_runtime"]) / record["requested_runtime"] * 100.0 > config["runtime_tolerance"]:
+            return "retry", "runtime-out-of-tolerance"
+        packets = metrics.get("packets")
+        if packets is None or packets <= 0:
+            return "retry", "total-receive-failure"
+        if metrics.get("lost_percent") is None:
+            return "retry", "missing-statistics"
+        if metrics["lost_percent"] > config["max_loss_pct"]:
+            return "fail", "loss %.3f%% exceeds %.3f%%" % (
+                metrics["lost_percent"],
+                config["max_loss_pct"],
+            )
+        return "pass", "loss %.3f%% within %.3f%%" % (
+            metrics["lost_percent"],
+            config["max_loss_pct"],
+        )
+
+
+class Hunter(object):
+    def __init__(self, config):
+        self.config = config
+        self.trials = []
+        self.runner = TrialRunner(config, config["result_file"])
+        self.control_failures = 0
+        self.status = "running"
+        self.abort_reason = None
+        self.selected = None
+        self.selection_reason = None
+        self.passes = {}
+        self.pruned = []
+
+    def record(self, trial):
+        self.trials.append(trial)
+        log(
+            "trial %d %-6s rate=%s runtime=%ss -> %s (%s)"
+            % (
+                trial["number"],
+                trial["phase"],
+                render_human_rate(trial["requested_rate"]),
+                trial["requested_runtime"],
+                trial["classification"],
+                trial["reason"],
+            )
+        )
+
+    def abort(self, reason):
+        self.status = "aborted"
+        self.abort_reason = reason
+        raise HunterError(reason)
+
+    def trial_with_retries(self, rate, runtime, phase):
+        """Run a trial, retrying transient/inconclusive results."""
+        attempts = self.config["max_retries"] + 1
+        last = None
+        for attempt in range(1, attempts + 1):
+            trial = self.runner.run(rate, runtime, phase, attempt)
+            trial["retry_count"] = attempt - 1
+            self.record(trial)
+            last = trial
+            if trial["classification"] in ("pass", "fail"):
+                self.control_failures = 0
+                return trial
+            if trial["reason"] == "total-receive-failure":
+                self.control_failures += 1
+            elif trial["reason"] in ("timeout", "missing-statistics") or "exited" in trial["reason"]:
+                self.control_failures += 1
+            else:
+                self.control_failures = 0
+            if self.control_failures >= attempts:
+                if phase in ("bootstrap", "warmup"):
+                    self.abort(
+                        "catastrophic receiver failure at the %.0f bps floor: %s"
+                        % (rate, trial["reason"])
+                    )
+                self.abort("repeated control-plane/receiver failure: %s" % trial["reason"])
+            if trial["classification"] == "retry" and attempt < attempts:
+                time.sleep(self.config["trial_gap"])
+        return last
+
+    def warmup(self):
+        if not self.config["warmup_enabled"]:
+            return
+        self.trial_with_retries(
+            self.config["floor"], self.config["warmup_time"], "warmup"
+        )
+
+    def search(self):
+        config = self.config
+        floor = config["floor"]
+        ceiling = config["ceiling"]
+        max_rate = config["max_rate"]
+
+        bootstrap = self.trial_with_retries(floor, config["search_time"], "bootstrap")
+        if bootstrap["classification"] != "pass":
+            if "achieved-rate-out-of-tolerance" in bootstrap["reason"]:
+                self.abort(
+                    "generator cannot reach the %.0f bps floor (%s); raise "
+                    "--bitrate-range's lower bound or use more --udp-fanout "
+                    "queues" % (floor, bootstrap["reason"])
+                )
+            self.abort(
+                "catastrophic receive failure: the nonzero floor %s did not pass "
+                "after %d retries (%s)"
+                % (render_human_rate(floor), config["max_retries"], bootstrap["reason"])
+            )
+        self.passes[floor] = bootstrap
+
+        # Find the first failing upper bound, extending upward while the bound
+        # passes and the configured maximum allows it.
+        upper_trial = self.trial_with_retries(ceiling, config["search_time"], "search")
+        while upper_trial["classification"] == "pass":
+            self.passes[ceiling] = upper_trial
+            if ceiling >= max_rate:
+                log(
+                    "upper bound %s passes and no higher rate is configured; "
+                    "hunting is capped here" % render_human_rate(ceiling)
+                )
+                return ceiling
+            ceiling = min(max_rate, max(ceiling * 2, ceiling + 1))
+            log("upper bound passed; extending search to %s" % render_human_rate(ceiling))
+            upper_trial = self.trial_with_retries(
+                ceiling, config["search_time"], "search"
+            )
+        high = ceiling
+        self.prune_above(high)
+
+        low = floor
+        while high > low and (high - low) / float(low) * 100.0 > config["granularity"]:
+            middle = int(round((low + high) / 2.0))
+            if middle <= low or middle >= high:
+                break
+            trial = self.trial_with_retries(middle, config["search_time"], "search")
+            if trial["classification"] == "pass":
+                self.passes[middle] = trial
+                low = middle
+            else:
+                self.prune_above(middle)
+                high = middle
+            log(
+                "bracket: low=%s high=%s"
+                % (render_human_rate(low), render_human_rate(high))
+            )
+        return low
+
+    def prune_above(self, failed_rate):
+        for rate in sorted(self.passes):
+            if rate >= failed_rate:
+                self.pruned.append(rate)
+                del self.passes[rate]
+
+    def validate(self):
+        config = self.config
+        rate = max(self.passes) if self.passes else config["floor"]
+        while rate >= config["floor"]:
+            all_passed = True
+            for pass_number in range(1, config["final_validation_passes"] + 1):
+                trial = self.trial_with_retries(
+                    rate, config["final_time"], "final-validation"
+                )
+                if trial["classification"] != "pass":
+                    all_passed = False
+                    break
+            if all_passed:
+                self.selected = rate
+                self.selection_reason = (
+                    "passed %d final-validation run(s) at %ds after search"
+                    % (config["final_validation_passes"], config["final_time"])
+                )
+                return
+            next_rate = int(rate * (1.0 - config["granularity"] / 100.0))
+            if next_rate >= rate:
+                next_rate = rate - 1
+            log(
+                "final validation failed at %s; stepping down to %s"
+                % (render_human_rate(rate), render_human_rate(next_rate))
+            )
+            rate = next_rate
+        self.abort("no rate passed final validation at or above the configured floor")
+
+    def run(self):
+        try:
+            if os.path.exists(self.config["result_file"]):
+                os.remove(self.config["result_file"])
+            self.warmup()
+            self.search()
+            self.validate()
+            self.status = "success"
+        except HunterError as error:
+            if self.status != "aborted":
+                self.status = "aborted"
+                self.abort_reason = str(error)
+            log("HUNTER-STATUS: aborted: %s" % self.abort_reason)
+        self.write_state()
+        return self.status == "success"
+
+    def write_state(self):
+        config = dict(self.config)
+        config.pop("base_cmd", None)
+        state = {
+            "schema": SCHEMA,
+            "status": self.status,
+            "abort_reason": self.abort_reason,
+            "config": config,
+            "selected_trial_number": None,
+            "selected_rate": self.selected,
+            "selection_reason": self.selection_reason,
+            "trials": self.trials,
+            "false_positive_rates_pruned": self.pruned,
+        }
+        if self.selected is not None:
+            selected_trial = None
+            for trial in reversed(self.trials):
+                if (
+                    trial["phase"] == "final-validation"
+                    and trial["classification"] == "pass"
+                    and trial["requested_rate"] == self.selected
+                ):
+                    selected_trial = trial
+                    break
+            state["selected_trial_number"] = (
+                selected_trial["number"] if selected_trial else None
+            )
+        write_atomic(self.config["state_file"], json.dumps(state, indent=2) + "\n")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base-cmd", required=True,
+                        help="iperf3 command without --bitrate/--json")
+    parser.add_argument("--bitrate-range", required=True,
+                        help="search range LOW-HIGH, e.g. 1G-10G")
+    parser.add_argument("--max-loss-pct", type=float, default=0.0)
+    parser.add_argument("--search-time", type=int, default=8)
+    parser.add_argument("--final-time", type=int, default=None)
+    parser.add_argument("--warmup-time", type=int, default=10)
+    parser.add_argument("--no-warmup", action="store_true")
+    parser.add_argument("--max-retries", type=int, default=2)
+    parser.add_argument("--trial-gap", type=float, default=1.0)
+    parser.add_argument("--granularity", type=float, default=1.0,
+                        help="search granularity in percent")
+    parser.add_argument("--min-rate", default=None)
+    parser.add_argument("--max-rate", default=None)
+    parser.add_argument("--rate-tolerance", type=float, default=5.0,
+                        help="achieved TX rate tolerance in percent")
+    parser.add_argument("--runtime-tolerance", type=float, default=5.0,
+                        help="trial runtime tolerance in percent")
+    parser.add_argument("--final-validation-passes", type=int, default=1)
+    parser.add_argument("--trial-timeout-grace", type=int, default=30)
+    parser.add_argument("--state-file", default="hunter.json")
+    parser.add_argument("--result-file", default="iperf-client-result.txt")
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    try:
+        begin, end = parse_range(args.bitrate_range)
+        floor = max(begin, parse_rate(args.min_rate)) if args.min_rate else begin
+        max_rate = parse_rate(args.max_rate) if args.max_rate else end
+        if max_rate < floor:
+            raise HunterError("max rate is below the search floor")
+        config = {
+            "base_cmd": args.base_cmd,
+            "range": {"begin": begin, "end": end},
+            "floor": floor,
+            "ceiling": end,
+            "max_rate": max_rate,
+            "max_loss_pct": args.max_loss_pct,
+            "search_time": args.search_time,
+            "final_time": args.final_time or max(args.search_time, 30),
+            "warmup_enabled": not args.no_warmup,
+            "warmup_time": args.warmup_time,
+            "max_retries": args.max_retries,
+            "trial_gap": args.trial_gap,
+            "granularity": args.granularity,
+            "rate_tolerance": args.rate_tolerance,
+            "runtime_tolerance": args.runtime_tolerance,
+            "final_validation_passes": args.final_validation_passes,
+            "trial_timeout_grace": args.trial_timeout_grace,
+            "state_file": args.state_file,
+            "result_file": args.result_file,
+            "defaults": {
+                "search_time": 8,
+                "final_time": "max(search-time, 30)",
+                "warmup_time": 10,
+                "max_retries": 2,
+                "trial_gap": 1.0,
+                "granularity": 1.0,
+                "rate_tolerance": 5.0,
+                "runtime_tolerance": 5.0,
+                "final_validation_passes": 1,
+            },
+        }
+    except HunterError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    return 0 if Hunter(config).run() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
