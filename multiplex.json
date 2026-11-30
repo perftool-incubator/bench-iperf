@@ -17,6 +17,11 @@
             "args": [ "gsro" ],
             "vals": "^true$|^false$"
         },
+        "offload": {
+            "description": "UDP GSO (sender) / GRO (receiver) support",
+            "args": [ "gso", "gro" ],
+            "vals": "^true$|^false$"
+        },
         "ipv": {
             "description": "ipv4 or ipv6",
             "args": [ "ipv" ],
@@ -24,7 +29,7 @@
         },
         "positive_integer": {
             "description": "a whole number greater than 0",
-            "args": [ "length", "time", "omit", "num-peers", "nthreads", "hunt-probe-time", "hunt-confirm-attempts" ],
+            "args": [ "length", "time", "omit", "num-peers", "nthreads", "hunt-probe-time", "hunt-confirm-attempts", "udp-fanout", "rx-affinity" ],
             "vals": "[1-9][0-9]*"
         },
         "bitrate": {
@@ -61,6 +66,11 @@
             "description" : "a range of size_KMG",
             "args" : [ "bitrate-range" ],
             "vals" : "[0-9]*[KMG]\\-[0-9]*[KMG]"
+        },
+        "fanout-affinity": {
+            "description": "comma-separated CPU numbers or ranges, one per fan-out worker",
+            "args": [ "fanout-affinity" ],
+            "vals": "^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$"
         }
     }
 }
