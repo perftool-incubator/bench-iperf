@@ -4,15 +4,14 @@ import lzma
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
+import support
+from support import REPO_ROOT, run_client, run_server, wait_for_server_log
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR_PATH = REPO_ROOT / "iperf-validate-gsro.py"
 
 
@@ -21,115 +20,6 @@ def load_validator():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def write_client_harness(temporary, version_supports_gsro=True):
-    temporary = Path(temporary)
-    binary_directory = temporary / "bin"
-    binary_directory.mkdir()
-
-    base = temporary / "iperf-base"
-    base.write_text(
-        "\n".join(
-            [
-                "dump_runtime() { :; }",
-                "validate_label() { :; }",
-                "validate_sw_prereqs() { :; }",
-                "iperf_parse_cpu_pin() { return 0; }",
-                "iperf_get_passthru_time() { return 1; }",
-                "exit_error() { echo \"TEST exit_error: $*\"; exit 1; }",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    iperf3 = binary_directory / "iperf3"
-    iperf3.write_text(
-        "\n".join(
-            [
-                "#!/bin/bash",
-                'if [[ "$1" == "--version" ]]; then',
-                '    echo "iperf3 3.21"',
-                '    echo "GSO/GRO support"'
-                if version_supports_gsro
-                else '    echo "no UDP offload support"',
-                "    exit 0",
-                "fi",
-                'printf "%s\\n" "$@" >> "$IPERF3_LOG"',
-                "exit 0",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    iperf3.chmod(0o755)
-
-    ss = binary_directory / "ss"
-    ss.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-    ss.chmod(0o755)
-
-    client = temporary / "iperf-client-test"
-    source = (REPO_ROOT / "iperf-client").read_text(encoding="utf-8")
-    source = source.replace(". /usr/bin/iperf-base", f". {base}")
-    source = source.replace("timeout_sec=10", "timeout_sec=0")
-    client.write_text(source, encoding="utf-8")
-    return client, binary_directory, temporary / "iperf3-args.txt"
-
-
-def run_client(temporary, arguments, version_supports_gsro=True):
-    client, binary_directory, log_path = write_client_harness(
-        temporary, version_supports_gsro=version_supports_gsro
-    )
-
-    listener = None
-    for port in range(32000, 32100, 2):
-        candidate = socket.socket()
-        try:
-            candidate.bind(("127.0.0.1", port))
-            candidate.listen(1)
-            listener = candidate
-            break
-        except OSError:
-            candidate.close()
-    if listener is None:
-        raise RuntimeError("could not reserve an iperf control port")
-
-    engine_id = (listener.getsockname()[1] - 30000) // 2
-    environment = dict(
-        os.environ,
-        PATH=f"{binary_directory}:{os.environ['PATH']}",
-        id=str(engine_id),
-        IPERF3_LOG=str(log_path),
-    )
-    try:
-        result = subprocess.run(
-            ["bash", str(client), *arguments],
-            cwd=temporary,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    finally:
-        listener.close()
-
-    output = (Path(temporary) / "iperf-client-stderrout.txt").read_text(encoding="utf-8")
-    return result, output, log_path
-
-
-def wait_for_server_log(log_path):
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if log_path.exists():
-            try:
-                arguments = log_path.read_text(encoding="utf-8").splitlines()
-            except OSError:
-                arguments = []
-            if "--format" in arguments and "-s" in arguments:
-                return
-        time.sleep(0.01)
-    raise AssertionError(f"server did not write its command to {log_path}")
 
 
 class GsroPrevalidationTests(unittest.TestCase):
@@ -481,38 +371,14 @@ class GsroClientScriptTests(unittest.TestCase):
 class GsroServerScriptTests(unittest.TestCase):
     def test_server_discards_gsro_from_final_command(self):
         with tempfile.TemporaryDirectory(prefix="iperf-gsro-server-") as temporary:
-            temporary = Path(temporary)
-            client, binary_directory, log_path = write_client_harness(temporary)
-            del client
-            (temporary / "msgs" / "tx").mkdir(parents=True)
-
-            server = temporary / "iperf-server-start-test"
-            source = (REPO_ROOT / "iperf-server-start").read_text(encoding="utf-8")
-            source = source.replace(". /usr/bin/iperf-base", f". {temporary / 'iperf-base'}")
-            source = source.replace("sleep 10", "sleep 0")
-            server.write_text(source, encoding="utf-8")
-
-            environment = dict(
-                os.environ,
-                PATH=f"{binary_directory}:{os.environ['PATH']}",
-                id="1600",
-                IPERF3_LOG=str(log_path),
+            result, output, log_path = run_server(
+                temporary, ["--protocol", "udp", "--gsro", "false"]
             )
-            result = subprocess.run(
-                ["bash", str(server), "--protocol", "udp", "--gsro", "false"],
-                cwd=temporary,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            output = (temporary / "iperf-server-stderrout.txt").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("server ignores it", output)
             self.assertIn("control connection", output)
             wait_for_server_log(log_path)
-            arguments = log_path.read_text(encoding="utf-8").splitlines()
-            self.assertNotIn("--gsro", arguments)
+            self.assertNotIn("--gsro", log_path.read_text(encoding="utf-8").splitlines())
 
 
 if __name__ == "__main__":
