@@ -160,7 +160,8 @@ def main():
     seen = occurrence(state_dir, rate)
     mode = pick_mode(scenario, rate, seen, runtime)
     with open(os.path.join(state_dir, "calls.jsonl"), "a") as handle:
-        handle.write(json.dumps({"rate": rate, "runtime": runtime, "mode": mode}) + "\n")
+        call = {"rate": rate, "runtime": runtime, "mode": mode, "timestamp": time.time()}
+        handle.write(json.dumps(call) + "\n")
     if mode == "timeout":
         time.sleep(runtime + 5)
         return 0

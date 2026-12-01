@@ -106,6 +106,29 @@ class HunterTest(unittest.TestCase):
         self.assertEqual(selected["phase"], "final-validation")
         self.assertEqual(selected["classification"], "pass")
 
+    def test_trial_markers_enclose_iperf_execution(self):
+        self.scenario(threshold_bps=9e9)
+        self.run_hunter(range_="8G-9G")
+        result = Path(self.workdir, "iperf-client-result.txt").read_text()
+        markers = {
+            label: float(timestamp)
+            for label, timestamp in (
+                line.split()
+                for line in result.splitlines()
+                if line.startswith(("BEGIN-TS-", "END-TS-"))
+            )
+        }
+        calls = self.calls()
+        trials = self.state()["trials"]
+        self.assertEqual(len(calls), len(trials))
+        for trial, call in zip(trials, calls):
+            number = trial["number"]
+            begin = markers[f"BEGIN-TS-{number}"]
+            end = markers[f"END-TS-{number}"]
+            self.assertLessEqual(begin, call["timestamp"])
+            self.assertGreaterEqual(end, call["timestamp"])
+            self.assertAlmostEqual(end - begin, trial["elapsed"], delta=0.001)
+
     def test_transient_timeout_is_retried_without_moving_bounds(self):
         self.scenario(
             threshold_bps=12e9,
@@ -199,6 +222,24 @@ class HunterTest(unittest.TestCase):
         self.assertTrue(any(t["classification"] == "fail" for t in finals))
         self.assertEqual(finals[-1]["classification"], "pass")
 
+    def test_final_validation_attempts_floor_before_stopping(self):
+        self.scenario(threshold_by_runtime={"30": 8e9}, threshold_bps=8.04e9)
+        self.run_hunter(range_="8G-8.04G")
+        finals = [call["rate"] for call in self.calls() if call["runtime"] == 30]
+        self.assertEqual(finals, [8.04e9, 8e9])
+        self.assertEqual(self.state()["selected_rate"], 8e9)
+
+    def test_final_validation_aborts_when_floor_fails(self):
+        self.scenario(threshold_by_runtime={"30": 7e9}, threshold_bps=8e9)
+        code, _ = self.run_hunter("--max-rate", "8G", "--no-warmup", expect_success=False)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(
+            [(call["rate"], call["runtime"]) for call in self.calls()],
+            [(8e9, 8), (8e9, 30)],
+        )
+        self.assertEqual(self.state()["status"], "aborted")
+        self.assertIsNone(self.state()["selected_rate"])
+
     def test_repeated_total_receive_failure_at_floor_aborts(self):
         self.scenario(always_mode="zero_rx")
         code, output = self.run_hunter(expect_success=False)
@@ -217,6 +258,20 @@ class HunterTest(unittest.TestCase):
         self.assertIn(20e9, rates)
         self.assertIn(40e9, rates)
         self.assertEqual(state["selected_rate"], 40e9)
+
+    def test_initial_upper_bound_is_capped_before_bisection(self):
+        self.scenario(threshold_bps=9e9)
+        self.run_hunter("--max-rate", "10G", "--no-warmup")
+        rates = [call["rate"] for call in self.calls()]
+        self.assertEqual(rates[:3], [8e9, 10e9, 9e9])
+        self.assertLessEqual(max(rates), 10e9)
+        self.assertEqual(self.state()["selected_rate"], 9e9)
+
+    def test_passing_max_rate_caps_selected_rate(self):
+        self.scenario(threshold_bps=16e9)
+        self.run_hunter("--max-rate", "10G")
+        self.assertLessEqual(max(call["rate"] for call in self.calls()), 10e9)
+        self.assertEqual(self.state()["selected_rate"], 10e9)
 
     def test_queue_limit_is_a_ceiling_not_a_pass(self):
         # Loss never fails here; only the sender's queue wall stops the climb.

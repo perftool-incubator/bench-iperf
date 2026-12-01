@@ -335,11 +335,9 @@ class TrialRunner(object):
         command += " --bitrate " + render_rate(rate_bps)
         timeout = max(int(runtime) + self.config["trial_timeout_grace"], int(runtime) * 2)
         netdev_before = self.netdev.snapshot()
-        started = time.time()
         timed_out = False
         returncode = None
-        stdout = ""
-        stderr = ""
+        started = time.time()
         try:
             completed = subprocess.run(
                 command,
@@ -348,17 +346,18 @@ class TrialRunner(object):
                 stderr=subprocess.PIPE,
                 timeout=timeout,
             )
-            returncode = completed.returncode
-            stdout = completed.stdout.decode("utf-8", "replace")
-            stderr = completed.stderr.decode("utf-8", "replace")
         except subprocess.TimeoutExpired as expired:
+            finished = time.time()
             timed_out = True
-            if expired.stdout:
-                stdout = expired.stdout.decode("utf-8", "replace")
-            if expired.stderr:
-                stderr = expired.stderr.decode("utf-8", "replace")
-        elapsed = time.time() - started
+            stdout_bytes, stderr_bytes = expired.stdout or b"", expired.stderr or b""
+        else:
+            finished = time.time()
+            returncode = completed.returncode
+            stdout_bytes, stderr_bytes = completed.stdout, completed.stderr
+        elapsed = finished - started
         netdev_delta = NetdevProbe.delta(netdev_before, self.netdev.snapshot())
+        stdout = stdout_bytes.decode("utf-8", "replace")
+        stderr = stderr_bytes.decode("utf-8", "replace")
 
         json_name = f"iperf-trial-{number_}.json"
         log_name = f"iperf-trial-{number_}.log"
@@ -378,10 +377,10 @@ class TrialRunner(object):
 
         # Keep the cumulative log for the post-processor / CDM periods.  The
         # trial number must equal the iperf3 server's test #N.
-        block = f"BEGIN-TS-{number_} {time.time():.6f}\n"
+        block = f"BEGIN-TS-{number_} {started:.6f}\n"
         block += render_intervals(parsed) if parsed else stdout
         block += stderr
-        block += f"END-TS-{number_} {time.time():.6f}\n"
+        block += f"END-TS-{number_} {finished:.6f}\n"
         with open(self.result_file, "a") as handle:
             if handle.tell() == 0:
                 handle.write("HUNTING begin:\n")
@@ -621,7 +620,9 @@ class Hunter(object):
 
         # Find the first failing upper bound, extending upward while the bound
         # passes and the configured maximum allows it.
-        upper_trial = self.trial_with_retries(ceiling, config["search_time"], "search")
+        upper_trial = bootstrap
+        if ceiling > floor:
+            upper_trial = self.trial_with_retries(ceiling, config["search_time"], "search")
         while upper_trial["classification"] == "pass":
             self.passes[ceiling] = upper_trial
             if ceiling >= max_rate:
@@ -664,8 +665,9 @@ class Hunter(object):
 
     def validate(self):
         config = self.config
-        rate = max(self.passes) if self.passes else config["floor"]
-        while rate >= config["floor"]:
+        floor = config["floor"]
+        rate = max(self.passes, default=floor)
+        while True:
             all_passed = True
             for pass_number in range(1, config["final_validation_passes"] + 1):
                 trial = self.trial_with_retries(
@@ -681,9 +683,10 @@ class Hunter(object):
                     % (config["final_validation_passes"], config["final_time"])
                 )
                 return
-            next_rate = int(rate * (1.0 - config["granularity"] / 100.0))
-            if next_rate >= rate:
-                next_rate = rate - 1
+            if rate == floor:
+                break
+            reduced_rate = int(rate * (1.0 - config["granularity"] / 100.0))
+            next_rate = max(floor, min(rate - 1, reduced_rate))
             log(
                 "final validation failed at %s; stepping down to %s"
                 % (render_human_rate(rate), render_human_rate(next_rate))
@@ -790,7 +793,7 @@ def main():
             "base_cmd": args.base_cmd,
             "range": {"begin": begin, "end": end},
             "floor": floor,
-            "ceiling": end,
+            "ceiling": max(floor, min(end, max_rate)),
             "max_rate": max_rate,
             "max_loss_pct": args.max_loss_pct,
             "search_time": args.search_time,
