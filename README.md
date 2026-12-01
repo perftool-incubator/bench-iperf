@@ -105,6 +105,15 @@ iperf3 control connection. A run with `role: "server"` is rejected before
 engines are deployed. The client also checks that `iperf3 --version` advertises
 `GSO/GRO support`.
 
+That pre-deployment check is registered as the `controller.pre-script` in
+`rickshaw.json`, so it relies on the standard rickshaw layout where `%run-dir%`
+sits next to `config/rickshaw-run.json` (or `.json.xz`). If no run
+configuration is found the check prints a `WARNING` and is skipped instead of
+blocking every iperf run; a configuration that exists but cannot be parsed
+still fails the run with exit code 2. Client engine ids are taken from the run's
+`endpoints` (falling back to `bench-ids`), so a server engine id is not
+mistaken for a client when the run mixes roles.
+
 `gso` and `gro` control the two halves separately, which matters when the
 sender and receiver are different bottlenecks:
 

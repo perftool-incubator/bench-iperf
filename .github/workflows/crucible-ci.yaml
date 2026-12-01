@@ -28,6 +28,7 @@ jobs:
             .github/workflows/crucible-merged.yaml
             .github/workflows/crucible-ci.yaml
             .github/workflows/fork-check.yaml
+            .github/workflows/unittest.yaml
             docs/**
       - name: Display changes
         run: echo '${{ toJSON(steps.filter.outputs) }}' | jq .

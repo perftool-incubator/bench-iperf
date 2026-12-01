@@ -1,5 +1,19 @@
 # iperf Post-Processor Testing
 
+## Test suites
+
+Two suites live in this repo and they are not interchangeable:
+
+- `tests/` — fast, dependency-free tests for the pre-validation script, the
+  `iperf-client` / `iperf-server-start` parameter plumbing, and the
+  `multiplex.json` patterns. Run with
+  `python3 -m unittest discover -s tests`. Gated in CI by `call-unittest` in
+  `.github/workflows/crucible-ci.yaml` and by `.github/workflows/unittest.yaml`
+  on every pull request (including forks).
+- `unit-test/` — post-processor tests that run against real and synthetic
+  production samples plus a toolbox checkout; they need the virtual environment
+  described below and are not yet CI-gated.
+
 The CPU pinning tests use fake sysfs data and a toolbox checkout with the
 L3 selector. Run them without a virtual environment:
 

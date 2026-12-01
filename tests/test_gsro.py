@@ -27,14 +27,14 @@ class GsroPrevalidationTests(unittest.TestCase):
         self.validator = load_validator()
 
     def parameter(self, role="client", **overrides):
-        parameter = {"arg": "gsro", "vals": ["true"], "role": role}
+        parameter = {"arg": "gsro", "val": "true", "role": role}
         parameter.update(overrides)
         return parameter
 
     def test_valid_client_udp_parameter_passes(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
                 self.parameter(role="client"),
             ]
         )
@@ -45,14 +45,14 @@ class GsroPrevalidationTests(unittest.TestCase):
             [
                 {
                     "arg": "protocol",
-                    "vals": ["tcp"],
+                    "val": "tcp",
                     "role": "client",
                     "benchmark": "uperf",
                     "id": "1",
                 },
                 {
                     "arg": "protocol",
-                    "vals": ["udp"],
+                    "val": "udp",
                     "role": "client",
                     "benchmark": "iperf",
                     "id": "1",
@@ -67,7 +67,7 @@ class GsroPrevalidationTests(unittest.TestCase):
             [
                 {
                     "arg": "protocol",
-                    "vals": ["tcp"],
+                    "val": "tcp",
                     "role": "client",
                     "benchmark": "iperf",
                     "id": "1",
@@ -80,8 +80,8 @@ class GsroPrevalidationTests(unittest.TestCase):
 
     def test_id_scoped_protocol_is_used(self):
         parameters = [
-            {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "1"},
-            {"arg": "protocol", "vals": ["tcp"], "role": "client", "id": "2"},
+            {"arg": "protocol", "val": "udp", "role": "client", "id": "1"},
+            {"arg": "protocol", "val": "tcp", "role": "client", "id": "2"},
         ]
 
         for gsro_id, expected_errors in (("1", 0), ("2", 1)):
@@ -94,7 +94,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_global_gsro_requires_udp_for_every_client(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client", "id": "2"},
                 self.parameter(),
             ],
             {"1", "2"},
@@ -104,7 +104,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_global_gsro_fails_closed_without_client_ids(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client", "id": "2"},
                 self.parameter(),
             ]
         )
@@ -112,8 +112,8 @@ class GsroPrevalidationTests(unittest.TestCase):
 
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                {"arg": "protocol", "vals": ["tcp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client", "id": "2"},
                 self.parameter(),
             ]
         )
@@ -122,8 +122,8 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_global_udp_rejects_one_non_udp_client(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                {"arg": "protocol", "vals": ["tcp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client", "id": "2"},
                 self.parameter(),
             ],
             {"1", "2"},
@@ -135,13 +135,13 @@ class GsroPrevalidationTests(unittest.TestCase):
             [
                 {
                     "arg": "protocol",
-                    "vals": ["udp"],
+                    "val": "udp",
                     "role": "client",
                     "id": "1+3",
                 },
                 {
                     "arg": "protocol",
-                    "vals": ["udp"],
+                    "val": "udp",
                     "role": "client",
                     "id": "2+4",
                 },
@@ -153,7 +153,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_absent_id_applies_to_all_engine_ids(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
                 self.parameter(),
             ],
             {"1", "2"},
@@ -162,7 +162,7 @@ class GsroPrevalidationTests(unittest.TestCase):
 
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["tcp"], "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client"},
                 self.parameter(id="2"),
             ]
         )
@@ -174,7 +174,7 @@ class GsroPrevalidationTests(unittest.TestCase):
             "iterations": [
                 {
                     "params": [
-                        {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "2"},
+                        {"arg": "protocol", "val": "udp", "role": "client", "id": "2"},
                         self.parameter(),
                     ]
                 }
@@ -183,11 +183,118 @@ class GsroPrevalidationTests(unittest.TestCase):
         errors, _ = self.validator.validate_run(run)
         self.assertEqual(len(errors), 1)
 
+    def test_saved_config_shape_uses_val_with_uuid_and_benchmark(self):
+        run = {
+            "bench-ids": "iperf:1",
+            "iterations": [
+                {
+                    "iteration-uuid": "A3ED9C84-C7FB-11F1-85FF-52540047B6DB",
+                    "params": [
+                        {
+                            "arg": "protocol",
+                            "benchmark": "iperf",
+                            "param-uuid": "0A1B2C3D-C7FB-11F1-85FF-52540047B6DB",
+                            "role": "client",
+                            "val": "udp",
+                        },
+                        {
+                            "arg": "gsro",
+                            "benchmark": "iperf",
+                            "param-uuid": "1A2B3C4D-C7FB-11F1-85FF-52540047B6DB",
+                            "role": "client",
+                            "val": "true",
+                        },
+                    ],
+                }
+            ],
+        }
+        errors, _ = self.validator.validate_run(run)
+        self.assertEqual(errors, [])
+
+    def test_endpoint_client_ids_skip_server_engine_ids(self):
+        run = {
+            "bench-ids": "iperf:1-2",
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "engine-userenvs": {"client": {"1": "alma9"}},
+                },
+                {
+                    "type": "remotehosts",
+                    "engine-userenvs": {"server": {"2": "alma9"}},
+                },
+            ],
+            "iterations": [
+                {
+                    "params": [
+                        {"arg": "protocol", "val": "udp", "role": "client", "id": "1"},
+                        self.parameter(),
+                    ]
+                }
+            ],
+        }
+        self.assertEqual(self.validator.iperf_client_ids(run), {"1"})
+        errors, _ = self.validator.validate_run(run)
+        self.assertEqual(errors, [])
+
+    def test_endpoint_client_ids_support_remotes_and_pods_shapes(self):
+        remotes = [
+            {
+                "remotes": [
+                    {"engines": [{"role": "client", "ids": [1, 3]}]},
+                    {"engines": [{"role": "server", "ids": [2]}]},
+                ]
+            }
+        ]
+        pods = [
+            {
+                "pods": [
+                    {"engines": [{"role": "client", "ids": "1+4"}]},
+                    {"engines": [{"role": "server", "ids": "2"}]},
+                ]
+            }
+        ]
+        self.assertEqual(self.validator.endpoint_client_ids(remotes), {"1", "3"})
+        self.assertEqual(self.validator.endpoint_client_ids(pods), {"1", "4"})
+        self.assertEqual(self.validator.endpoint_client_ids(None), set())
+
+    def test_endpoint_client_ids_fall_back_to_bench_ids(self):
+        run = {"bench-ids": "iperf:1-2", "endpoints": []}
+        self.assertEqual(self.validator.iperf_client_ids(run), {"1", "2"})
+
+    def test_missing_run_config_skips_validation_with_warning(self):
+        with tempfile.TemporaryDirectory(prefix="iperf-gsro-missing-") as temporary:
+            result = subprocess.run(
+                [sys.executable, str(VALIDATOR_PATH)],
+                cwd=temporary,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("WARNING: no rickshaw run configuration found", result.stderr)
+
+    def test_unreadable_run_config_still_fails(self):
+        with tempfile.TemporaryDirectory(prefix="iperf-gsro-corrupt-") as temporary:
+            base = Path(temporary)
+            config_directory = base / "config"
+            config_directory.mkdir()
+            (config_directory / "rickshaw-run.json").write_text(
+                "{not json", encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, str(VALIDATOR_PATH)],
+                cwd=base,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("could not read", result.stderr)
+
     def test_false_does_not_require_udp(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["tcp"], "role": "client"},
-                self.parameter(vals=["false"]),
+                {"arg": "protocol", "val": "tcp", "role": "client"},
+                self.parameter(val="false"),
             ]
         )
         self.assertEqual(errors, [])
@@ -195,13 +302,17 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_rejects_tcp_missing_udp_invalid_boolean_and_server_role(self):
         cases = {
             "tcp": [
-                {"arg": "protocol", "vals": ["tcp"], "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client"},
                 self.parameter(),
             ],
             "missing-udp": [self.parameter()],
             "invalid-boolean": [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                self.parameter(vals=["yes"]),
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                self.parameter(val="yes"),
+            ],
+            "missing-value": [
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                {"arg": "gsro", "role": "client"},
             ],
             "server-role": [self.parameter(role="server")],
         }
@@ -213,7 +324,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_role_all_passes_and_logs_client_negotiation(self):
         errors, messages = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "all"},
+                {"arg": "protocol", "val": "udp", "role": "all"},
                 self.parameter(role="all"),
             ]
         )
@@ -225,8 +336,8 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_all_iterations_are_validated(self):
         run = {
             "iterations": [
-                {"params": [{"arg": "protocol", "vals": ["udp"]}, self.parameter()]},
-                {"params": [{"arg": "protocol", "vals": ["tcp"]}, self.parameter()]},
+                {"params": [{"arg": "protocol", "val": "udp"}, self.parameter()]},
+                {"params": [{"arg": "protocol", "val": "tcp"}, self.parameter()]},
             ]
         }
         errors, _ = self.validator.validate_run(run)
@@ -250,8 +361,8 @@ class GsroPrevalidationTests(unittest.TestCase):
                         "iterations": [
                             {
                                 "params": [
-                                    {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                                    {"arg": "gsro", "vals": ["true"], "role": "all"},
+                                    {"arg": "protocol", "val": "udp", "role": "client"},
+                                    {"arg": "gsro", "val": "true", "role": "all"},
                                 ]
                             }
                         ]
