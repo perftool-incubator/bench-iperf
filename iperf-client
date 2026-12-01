@@ -14,6 +14,10 @@ protocol=""
 length=""
 time=10
 gsro=false
+udp_fanout=""
+fanout_affinity=""
+gso=false
+gro=false
 hunt_probe_time=8
 # K=1 by default: a single full-duration confirm. K>1 (bidirectional reclaim)
 # is only useful when hunting a sharp, real loss cliff AND is unsafe for
@@ -37,7 +41,7 @@ num_peers=0
 nthreads=1
 
 echo "opts before: $@"
-longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:"
+longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:"
 opts=$(getopt -q -o "" --longoptions "$longopts" -n "getopt.sh" -- "$@");
 if [ $? -ne 0 ]; then
     exit_error "Unrecognized option specified"
@@ -108,6 +112,35 @@ while true; do
             echo "gsro=$gsro"
             shift
             ;;
+        --udp-fanout)
+            shift;
+            udp_fanout=$1
+            echo "udp-fanout=$udp_fanout"
+            shift
+            ;;
+        --fanout-affinity)
+            shift;
+            fanout_affinity=$1
+            echo "fanout-affinity=$fanout_affinity"
+            shift
+            ;;
+        --gso)
+            shift;
+            gso=$1
+            echo "gso=$gso"
+            shift
+            ;;
+        --gro)
+            shift;
+            gro=$1
+            echo "gro=$gro"
+            shift
+            ;;
+        --rx-affinity)
+            shift;
+            echo "rx-affinity=$1 (client ignores it; the server pins its RX thread)"
+            shift
+            ;;
         --passthru)     # iperf options that user wants passthru
             shift;
             pt_opts=$1
@@ -171,6 +204,49 @@ if [ "$gsro" == "true" ]; then
     iperf_version=$(iperf3 --version 2>&1) || exit_error "could not run iperf3 --version"
     if [[ "$iperf_version" != *"GSO/GRO support"* ]]; then
         exit_error "iperf3 does not advertise GSO/GRO support"
+    fi
+fi
+
+if [ "$gso" != "true" ] && [ "$gso" != "false" ]; then
+    exit_error "invalid gso value '${gso}': expected true or false"
+fi
+if [ "$gro" != "true" ] && [ "$gro" != "false" ]; then
+    exit_error "invalid gro value '${gro}': expected true or false"
+fi
+if [ "$gso" == "true" ] || [ "$gro" == "true" ]; then
+    if [ "$protocol" != "--udp" ]; then
+        exit_error "gso/gro require protocol=udp"
+    fi
+    iperf_version=$(iperf3 --version 2>&1) || exit_error "could not run iperf3 --version"
+    if [[ "$iperf_version" != *"GSO/GRO support"* ]]; then
+        exit_error "iperf3 does not advertise GSO/GRO support"
+    fi
+fi
+
+if [ -n "$udp_fanout" ]; then
+    case "$udp_fanout" in
+        ""|*[!0-9]*)
+            exit_error "invalid udp-fanout value '${udp_fanout}': expected a positive integer"
+            ;;
+    esac
+    if [ "$udp_fanout" -lt 1 ]; then
+        exit_error "invalid udp-fanout value '${udp_fanout}': expected a positive integer"
+    fi
+    if [ "$protocol" != "--udp" ]; then
+        exit_error "udp-fanout requires protocol=udp"
+    fi
+    if [ "$nthreads" -gt 1 ]; then
+        exit_error "udp-fanout is incompatible with nthreads>1; fan-out already provides the senders"
+    fi
+fi
+
+if [ -n "$fanout_affinity" ]; then
+    if [ -z "$udp_fanout" ]; then
+        exit_error "fanout-affinity requires udp-fanout"
+    fi
+    fanout_affinity_count=$(echo "$fanout_affinity" | tr "," "\n" | wc -l)
+    if [ "$fanout_affinity_count" -ne "$udp_fanout" ]; then
+        exit_error "fanout-affinity lists ${fanout_affinity_count} CPUs but udp-fanout is ${udp_fanout}"
     fi
 fi
 
@@ -342,6 +418,18 @@ esac
 options="--format k -c $remotehost -p $control_port $protocol $length"
 if [ "$gsro" == "true" ]; then
     options+=" --gsro"
+fi
+if [ "$gso" == "true" ]; then
+    options+=" --gso"
+fi
+if [ "$gro" == "true" ]; then
+    options+=" --gro"
+fi
+if [ -n "$udp_fanout" ]; then
+    options+=" --udp-fanout $udp_fanout"
+fi
+if [ -n "$fanout_affinity" ]; then
+    options+=" --fanout-affinity $fanout_affinity"
 fi
 if [ "$omit" -ne 0 ]; then
     options+=" --omit $omit"

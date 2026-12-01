@@ -12,7 +12,8 @@ See the [crucible-examples iperf documentation](https://github.com/perftool-incu
 - **IRQ/CPU pinning** - Pin iperf engine and NIC interrupts to specific CPUs for consistent performance
 - **Hunter mode** - Automatically find the max bitrate under a loss threshold with `--bitrate-range` (fast short-probe search + full-duration confirm)
 - **Protocol support** - TCP and UDP with automatic detection in post-processing
-- **UDP offload support** - Enable UDP GSO/GRO with the client-only `gsro` parameter
+- **UDP offload support** - Enable UDP GSO (sender) and GRO (receiver) with `gso`/`gro`, or both at once with `gsro`
+- **UDP fan-out** - Drive an aggregate UDP rate from N sender threads over one control connection (`udp-fanout`)
 - **Comprehensive metrics** - tx-Gbps, rx-Gbps, tx-retry/sec, rx-lost/sec, rx-pps
 
 ## Crucible run-file networking
@@ -52,6 +53,37 @@ Minimal parameter example:
 
 ## Configuration
 
+### UDP fan-out
+
+`udp-fanout` sends a single UDP test from N worker threads to one server
+process, each with its own socket and its own share of the aggregate
+`bitrate`. The server receives all N streams on one accounting thread. Use it
+to push past what a single sender thread can sustain:
+
+```json
+{
+  "params": [
+    { "arg": "protocol", "vals": ["udp"], "role": "client" },
+    { "arg": "bitrate", "vals": ["40G"], "role": "client" },
+    { "arg": "udp-fanout", "vals": ["4"], "role": "client" },
+    { "arg": "fanout-affinity", "vals": ["192,193,194,195"], "role": "client" },
+    { "arg": "rx-affinity", "vals": ["192"], "role": "server" }
+  ]
+}
+```
+
+`bitrate` stays the *aggregate* target; the fork splits it across the workers.
+`fanout-affinity` is optional but must list exactly `udp-fanout` CPUs, one per
+worker, and pins each sender thread to its CPU. `rx-affinity` pins the server
+single receive/accounting thread to a CPU, usually the one serving the data NIC
+interrupt, to avoid cross-core handoffs.
+
+Constraints: `udp-fanout` requires `protocol=udp`, is incompatible with
+`nthreads>1` (fan-out already provides the senders), and the fork rejects it
+with `--reverse`/`--bidir`. `fanout-affinity` requires `udp-fanout`. The client
+discards a server-scoped `rx-affinity` and the server discards a client-scoped
+`gso`, so `role: "all"` is safe for both.
+
 ### UDP GSO/GRO
 
 Set `gsro=true` to pass `--gsro` to the `iperf3` client and enable UDP GSO/GRO:
@@ -72,6 +104,43 @@ the server discards the option and the client negotiates GSO/GRO through the
 iperf3 control connection. A run with `role: "server"` is rejected before
 engines are deployed. The client also checks that `iperf3 --version` advertises
 `GSO/GRO support`.
+
+That pre-deployment check is registered as the `controller.pre-script` in
+`rickshaw.json`, so it relies on the standard rickshaw layout where `%run-dir%`
+sits next to `config/rickshaw-run.json` (or `.json.xz`). If no run
+configuration is found the check prints a `WARNING` and is skipped instead of
+blocking every iperf run; a configuration that exists but cannot be parsed
+still fails the run with exit code 2. Client engine ids are taken from the run's
+`endpoints` (falling back to `bench-ids`), so a server engine id is not
+mistaken for a client when the run mixes roles.
+
+`gso` and `gro` control the two halves separately, which matters when the
+sender and receiver are different bottlenecks:
+
+- `gso=true` (role `client`) enables UDP GSO on the **sender**, so one syscall
+  can carry a batch of datagrams.
+- `gro=true` (role `server`) enables UDP GRO on the **receiver**, so coalesced
+  datagrams arrive as one buffer.
+
+```json
+{
+  "params": [
+    { "arg": "protocol", "vals": ["udp"], "role": "client" },
+    { "arg": "gso", "vals": ["true"], "role": "client" },
+    { "arg": "gro", "vals": ["true"], "role": "server" }
+  ]
+}
+```
+
+Both accept `true` or `false`, default to `false`, and require `protocol=udp`;
+the client checks `iperf3 --version` for `GSO/GRO support` before running. The
+scripts accept either flag in either role and ignore the one that does not
+apply. A socket can still refuse an offload it was asked for, so iperf3 reports
+the *effective* state per stream (`end.streams[].udp.gso` / `gro`) and prints a
+warning when a requested offload was not enabled by any socket in that
+direction. Read those instead of assuming the parameter took effect; the
+server values are only visible with `-J` on the server or
+`--get-server-output` from the client.
 
 ### Bidirectional Mode
 

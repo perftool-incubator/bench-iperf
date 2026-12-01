@@ -38,9 +38,7 @@ def open_run_config(run_config):
 
 def parameter_values(parameter):
     value = parameter.get("val")
-    if value is not None:
-        return [value]
-    return parameter.get("vals", [])
+    return [] if value is None else [value]
 
 
 def is_client_parameter(parameter):
@@ -69,13 +67,63 @@ def expand_id_ranges(ids):
     return expanded
 
 
-def iperf_client_ids(run):
+def merge_id_values(ids):
+    merged = set()
+    for value in ids if isinstance(ids, (list, tuple, set)) else [ids]:
+        merged.update(expand_id_ranges(value))
+    return merged
+
+
+def engine_client_ids(engine):
+    if not isinstance(engine, dict) or engine.get("role") not in ("client", "all"):
+        return set()
+    return merge_id_values(engine.get("ids", []))
+
+
+def endpoint_client_ids(endpoints):
     client_ids = set()
+    if not isinstance(endpoints, list):
+        return client_ids
+    for endpoint in endpoints:
+        if not isinstance(endpoint, dict):
+            continue
+        engine_userenvs = endpoint.get("engine-userenvs")
+        if isinstance(engine_userenvs, dict):
+            endpoint_ids = set()
+            for role in ("client", "all"):
+                endpoint_ids.update(
+                    str(engine_id) for engine_id in (engine_userenvs.get(role) or {})
+                )
+            if endpoint_ids:
+                client_ids.update(endpoint_ids)
+                continue
+        for container in ("remotes", "pods"):
+            for member in endpoint.get(container) or []:
+                if not isinstance(member, dict):
+                    continue
+                for engine in member.get("engines") or []:
+                    client_ids.update(engine_client_ids(engine))
+    return client_ids
+
+
+def iperf_bench_ids(run):
+    bench_ids = set()
     for benchmark_and_ids in run.get("bench-ids", "").split(","):
         benchmark, separator, ids = benchmark_and_ids.partition(":")
         if separator and benchmark == "iperf":
-            client_ids.update(expand_id_ranges(ids))
-    return client_ids
+            bench_ids.update(expand_id_ranges(ids))
+    return bench_ids
+
+
+def iperf_client_ids(run):
+    bench_ids = iperf_bench_ids(run)
+    endpoint_ids = endpoint_client_ids(run.get("endpoints"))
+    if bench_ids:
+        scoped_ids = endpoint_ids & bench_ids
+        return scoped_ids or bench_ids
+    if endpoint_ids and run.get("benchmark", "iperf") == "iperf":
+        return endpoint_ids
+    return set()
 
 
 def parameter_applies_to_client(parameter, client_id):
@@ -163,9 +211,7 @@ def validate_run(run):
     errors = []
     messages = []
     iterations = run.get("iterations", [])
-    client_ids = iperf_client_ids(run) if "bench-ids" in run else None
-    if client_ids is not None and not client_ids:
-        client_ids = None
+    client_ids = iperf_client_ids(run) or None
     if not isinstance(iterations, list):
         return ["run iterations must be a list"], messages
 
@@ -186,10 +232,15 @@ def main():
     parser.add_argument("--run-dir")
     arguments, _ = parser.parse_known_args()
     candidates = run_config_candidates(arguments.run_dir)
-    run_config = next(
-        (candidate for candidate in candidates if candidate.is_file()),
-        candidates[0],
-    )
+    run_config = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if run_config is None:
+        print(
+            "WARNING: no rickshaw run configuration found (looked for "
+            + ", ".join(str(candidate) for candidate in candidates)
+            + "); skipping gsro pre-validation",
+            file=sys.stderr,
+        )
+        return 0
     try:
         with open_run_config(run_config) as config_file:
             run = json.load(config_file)

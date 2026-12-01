@@ -19,8 +19,11 @@ protocol=""
 bitrate_range=
 omit=0
 gsro=false
+rx_affinity=""
+gro=false
+gso=false
 
-longopts="ipv:,ifname:,cpu-pin:,bitrate:,passthru:,num-peers:,protocol:,bitrate-range:,omit:,nthreads:,gsro:"
+longopts="ipv:,ifname:,cpu-pin:,bitrate:,passthru:,num-peers:,protocol:,bitrate-range:,omit:,nthreads:,gsro:,rx-affinity:,gro:,gso:"
 opts=$(getopt -q -o "" --longoptions "$longopts" -n "getopt.sh" -- "$@");
 if [ $? -ne 0 ]; then
     exit_error  "Unrecognized option specified"
@@ -93,6 +96,23 @@ while true; do
             echo "gsro=$gsro (server ignores it; the client negotiates GSO/GRO through the control connection)"
             shift
             ;;
+        --rx-affinity)
+            shift;
+            rx_affinity=$1
+            echo "rx-affinity=$rx_affinity"
+            shift
+            ;;
+        --gro)
+            shift;
+            gro=$1
+            echo "gro=$gro"
+            shift
+            ;;
+        --gso)
+            shift;
+            echo "gso=$1 (server ignores it; GSO applies to the sender)"
+            shift
+            ;;
         --)
             shift;
             break
@@ -104,6 +124,18 @@ done
 
 if [ "$gsro" != "true" ] && [ "$gsro" != "false" ]; then
     exit_error "invalid gsro value '${gsro}': expected true or false"
+fi
+
+if [ "$gro" != "true" ] && [ "$gro" != "false" ]; then
+    exit_error "invalid gro value '${gro}': expected true or false"
+fi
+
+if [ -n "$rx_affinity" ]; then
+    case "$rx_affinity" in
+        ""|*[!0-9]*)
+            exit_error "invalid rx-affinity value '${rx_affinity}': expected a CPU number"
+            ;;
+    esac
 fi
 
 # IRQ pinning if num_peers is specified
@@ -313,6 +345,12 @@ esac
 
 passthru_opts=$(echo "$pt_opts" | sed 's/,/ /g')
 cmd="${cpu_pin_cmd} iperf3 -s --format k -p $control_port $passthru_opts"
+if [ -n "$rx_affinity" ]; then
+    cmd+=" --rx-affinity $rx_affinity"
+fi
+if [ "$gro" == "true" ]; then
+    cmd+=" --gro"
+fi
 if [ "$ipv" == "6" ]; then
     cmd+=" -6"
 fi

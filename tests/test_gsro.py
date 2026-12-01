@@ -4,15 +4,14 @@ import lzma
 import os
 from pathlib import Path
 import re
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 
+import support
+from support import REPO_ROOT, run_client, run_server, wait_for_server_log
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 VALIDATOR_PATH = REPO_ROOT / "iperf-validate-gsro.py"
 
 
@@ -23,128 +22,19 @@ def load_validator():
     return module
 
 
-def write_client_harness(temporary, version_supports_gsro=True):
-    temporary = Path(temporary)
-    binary_directory = temporary / "bin"
-    binary_directory.mkdir()
-
-    base = temporary / "iperf-base"
-    base.write_text(
-        "\n".join(
-            [
-                "dump_runtime() { :; }",
-                "validate_label() { :; }",
-                "validate_sw_prereqs() { :; }",
-                "iperf_parse_cpu_pin() { return 0; }",
-                "iperf_get_passthru_time() { return 1; }",
-                "exit_error() { echo \"TEST exit_error: $*\"; exit 1; }",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-
-    iperf3 = binary_directory / "iperf3"
-    iperf3.write_text(
-        "\n".join(
-            [
-                "#!/bin/bash",
-                'if [[ "$1" == "--version" ]]; then',
-                '    echo "iperf3 3.21"',
-                '    echo "GSO/GRO support"'
-                if version_supports_gsro
-                else '    echo "no UDP offload support"',
-                "    exit 0",
-                "fi",
-                'printf "%s\\n" "$@" >> "$IPERF3_LOG"',
-                "exit 0",
-            ]
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    iperf3.chmod(0o755)
-
-    ss = binary_directory / "ss"
-    ss.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-    ss.chmod(0o755)
-
-    client = temporary / "iperf-client-test"
-    source = (REPO_ROOT / "iperf-client").read_text(encoding="utf-8")
-    source = source.replace(". /usr/bin/iperf-base", f". {base}")
-    source = source.replace("timeout_sec=10", "timeout_sec=0")
-    client.write_text(source, encoding="utf-8")
-    return client, binary_directory, temporary / "iperf3-args.txt"
-
-
-def run_client(temporary, arguments, version_supports_gsro=True):
-    client, binary_directory, log_path = write_client_harness(
-        temporary, version_supports_gsro=version_supports_gsro
-    )
-
-    listener = None
-    for port in range(32000, 32100, 2):
-        candidate = socket.socket()
-        try:
-            candidate.bind(("127.0.0.1", port))
-            candidate.listen(1)
-            listener = candidate
-            break
-        except OSError:
-            candidate.close()
-    if listener is None:
-        raise RuntimeError("could not reserve an iperf control port")
-
-    engine_id = (listener.getsockname()[1] - 30000) // 2
-    environment = dict(
-        os.environ,
-        PATH=f"{binary_directory}:{os.environ['PATH']}",
-        id=str(engine_id),
-        IPERF3_LOG=str(log_path),
-    )
-    try:
-        result = subprocess.run(
-            ["bash", str(client), *arguments],
-            cwd=temporary,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-    finally:
-        listener.close()
-
-    output = (Path(temporary) / "iperf-client-stderrout.txt").read_text(encoding="utf-8")
-    return result, output, log_path
-
-
-def wait_for_server_log(log_path):
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if log_path.exists():
-            try:
-                arguments = log_path.read_text(encoding="utf-8").splitlines()
-            except OSError:
-                arguments = []
-            if "--format" in arguments and "-s" in arguments:
-                return
-        time.sleep(0.01)
-    raise AssertionError(f"server did not write its command to {log_path}")
-
-
 class GsroPrevalidationTests(unittest.TestCase):
     def setUp(self):
         self.validator = load_validator()
 
     def parameter(self, role="client", **overrides):
-        parameter = {"arg": "gsro", "vals": ["true"], "role": role}
+        parameter = {"arg": "gsro", "val": "true", "role": role}
         parameter.update(overrides)
         return parameter
 
     def test_valid_client_udp_parameter_passes(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
                 self.parameter(role="client"),
             ]
         )
@@ -155,14 +45,14 @@ class GsroPrevalidationTests(unittest.TestCase):
             [
                 {
                     "arg": "protocol",
-                    "vals": ["tcp"],
+                    "val": "tcp",
                     "role": "client",
                     "benchmark": "uperf",
                     "id": "1",
                 },
                 {
                     "arg": "protocol",
-                    "vals": ["udp"],
+                    "val": "udp",
                     "role": "client",
                     "benchmark": "iperf",
                     "id": "1",
@@ -177,7 +67,7 @@ class GsroPrevalidationTests(unittest.TestCase):
             [
                 {
                     "arg": "protocol",
-                    "vals": ["tcp"],
+                    "val": "tcp",
                     "role": "client",
                     "benchmark": "iperf",
                     "id": "1",
@@ -190,8 +80,8 @@ class GsroPrevalidationTests(unittest.TestCase):
 
     def test_id_scoped_protocol_is_used(self):
         parameters = [
-            {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "1"},
-            {"arg": "protocol", "vals": ["tcp"], "role": "client", "id": "2"},
+            {"arg": "protocol", "val": "udp", "role": "client", "id": "1"},
+            {"arg": "protocol", "val": "tcp", "role": "client", "id": "2"},
         ]
 
         for gsro_id, expected_errors in (("1", 0), ("2", 1)):
@@ -204,7 +94,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_global_gsro_requires_udp_for_every_client(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client", "id": "2"},
                 self.parameter(),
             ],
             {"1", "2"},
@@ -214,7 +104,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_global_gsro_fails_closed_without_client_ids(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client", "id": "2"},
                 self.parameter(),
             ]
         )
@@ -222,8 +112,8 @@ class GsroPrevalidationTests(unittest.TestCase):
 
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                {"arg": "protocol", "vals": ["tcp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client", "id": "2"},
                 self.parameter(),
             ]
         )
@@ -232,8 +122,8 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_global_udp_rejects_one_non_udp_client(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                {"arg": "protocol", "vals": ["tcp"], "role": "client", "id": "2"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client", "id": "2"},
                 self.parameter(),
             ],
             {"1", "2"},
@@ -245,13 +135,13 @@ class GsroPrevalidationTests(unittest.TestCase):
             [
                 {
                     "arg": "protocol",
-                    "vals": ["udp"],
+                    "val": "udp",
                     "role": "client",
                     "id": "1+3",
                 },
                 {
                     "arg": "protocol",
-                    "vals": ["udp"],
+                    "val": "udp",
                     "role": "client",
                     "id": "2+4",
                 },
@@ -263,7 +153,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_absent_id_applies_to_all_engine_ids(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
+                {"arg": "protocol", "val": "udp", "role": "client"},
                 self.parameter(),
             ],
             {"1", "2"},
@@ -272,7 +162,7 @@ class GsroPrevalidationTests(unittest.TestCase):
 
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["tcp"], "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client"},
                 self.parameter(id="2"),
             ]
         )
@@ -284,7 +174,7 @@ class GsroPrevalidationTests(unittest.TestCase):
             "iterations": [
                 {
                     "params": [
-                        {"arg": "protocol", "vals": ["udp"], "role": "client", "id": "2"},
+                        {"arg": "protocol", "val": "udp", "role": "client", "id": "2"},
                         self.parameter(),
                     ]
                 }
@@ -293,11 +183,118 @@ class GsroPrevalidationTests(unittest.TestCase):
         errors, _ = self.validator.validate_run(run)
         self.assertEqual(len(errors), 1)
 
+    def test_saved_config_shape_uses_val_with_uuid_and_benchmark(self):
+        run = {
+            "bench-ids": "iperf:1",
+            "iterations": [
+                {
+                    "iteration-uuid": "A3ED9C84-C7FB-11F1-85FF-52540047B6DB",
+                    "params": [
+                        {
+                            "arg": "protocol",
+                            "benchmark": "iperf",
+                            "param-uuid": "0A1B2C3D-C7FB-11F1-85FF-52540047B6DB",
+                            "role": "client",
+                            "val": "udp",
+                        },
+                        {
+                            "arg": "gsro",
+                            "benchmark": "iperf",
+                            "param-uuid": "1A2B3C4D-C7FB-11F1-85FF-52540047B6DB",
+                            "role": "client",
+                            "val": "true",
+                        },
+                    ],
+                }
+            ],
+        }
+        errors, _ = self.validator.validate_run(run)
+        self.assertEqual(errors, [])
+
+    def test_endpoint_client_ids_skip_server_engine_ids(self):
+        run = {
+            "bench-ids": "iperf:1-2",
+            "endpoints": [
+                {
+                    "type": "remotehosts",
+                    "engine-userenvs": {"client": {"1": "alma9"}},
+                },
+                {
+                    "type": "remotehosts",
+                    "engine-userenvs": {"server": {"2": "alma9"}},
+                },
+            ],
+            "iterations": [
+                {
+                    "params": [
+                        {"arg": "protocol", "val": "udp", "role": "client", "id": "1"},
+                        self.parameter(),
+                    ]
+                }
+            ],
+        }
+        self.assertEqual(self.validator.iperf_client_ids(run), {"1"})
+        errors, _ = self.validator.validate_run(run)
+        self.assertEqual(errors, [])
+
+    def test_endpoint_client_ids_support_remotes_and_pods_shapes(self):
+        remotes = [
+            {
+                "remotes": [
+                    {"engines": [{"role": "client", "ids": [1, 3]}]},
+                    {"engines": [{"role": "server", "ids": [2]}]},
+                ]
+            }
+        ]
+        pods = [
+            {
+                "pods": [
+                    {"engines": [{"role": "client", "ids": "1+4"}]},
+                    {"engines": [{"role": "server", "ids": "2"}]},
+                ]
+            }
+        ]
+        self.assertEqual(self.validator.endpoint_client_ids(remotes), {"1", "3"})
+        self.assertEqual(self.validator.endpoint_client_ids(pods), {"1", "4"})
+        self.assertEqual(self.validator.endpoint_client_ids(None), set())
+
+    def test_endpoint_client_ids_fall_back_to_bench_ids(self):
+        run = {"bench-ids": "iperf:1-2", "endpoints": []}
+        self.assertEqual(self.validator.iperf_client_ids(run), {"1", "2"})
+
+    def test_missing_run_config_skips_validation_with_warning(self):
+        with tempfile.TemporaryDirectory(prefix="iperf-gsro-missing-") as temporary:
+            result = subprocess.run(
+                [sys.executable, str(VALIDATOR_PATH)],
+                cwd=temporary,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("WARNING: no rickshaw run configuration found", result.stderr)
+
+    def test_unreadable_run_config_still_fails(self):
+        with tempfile.TemporaryDirectory(prefix="iperf-gsro-corrupt-") as temporary:
+            base = Path(temporary)
+            config_directory = base / "config"
+            config_directory.mkdir()
+            (config_directory / "rickshaw-run.json").write_text(
+                "{not json", encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, str(VALIDATOR_PATH)],
+                cwd=base,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("could not read", result.stderr)
+
     def test_false_does_not_require_udp(self):
         errors, _ = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["tcp"], "role": "client"},
-                self.parameter(vals=["false"]),
+                {"arg": "protocol", "val": "tcp", "role": "client"},
+                self.parameter(val="false"),
             ]
         )
         self.assertEqual(errors, [])
@@ -305,13 +302,17 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_rejects_tcp_missing_udp_invalid_boolean_and_server_role(self):
         cases = {
             "tcp": [
-                {"arg": "protocol", "vals": ["tcp"], "role": "client"},
+                {"arg": "protocol", "val": "tcp", "role": "client"},
                 self.parameter(),
             ],
             "missing-udp": [self.parameter()],
             "invalid-boolean": [
-                {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                self.parameter(vals=["yes"]),
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                self.parameter(val="yes"),
+            ],
+            "missing-value": [
+                {"arg": "protocol", "val": "udp", "role": "client"},
+                {"arg": "gsro", "role": "client"},
             ],
             "server-role": [self.parameter(role="server")],
         }
@@ -323,7 +324,7 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_role_all_passes_and_logs_client_negotiation(self):
         errors, messages = self.validator.validate_parameters(
             [
-                {"arg": "protocol", "vals": ["udp"], "role": "all"},
+                {"arg": "protocol", "val": "udp", "role": "all"},
                 self.parameter(role="all"),
             ]
         )
@@ -335,8 +336,8 @@ class GsroPrevalidationTests(unittest.TestCase):
     def test_all_iterations_are_validated(self):
         run = {
             "iterations": [
-                {"params": [{"arg": "protocol", "vals": ["udp"]}, self.parameter()]},
-                {"params": [{"arg": "protocol", "vals": ["tcp"]}, self.parameter()]},
+                {"params": [{"arg": "protocol", "val": "udp"}, self.parameter()]},
+                {"params": [{"arg": "protocol", "val": "tcp"}, self.parameter()]},
             ]
         }
         errors, _ = self.validator.validate_run(run)
@@ -360,8 +361,8 @@ class GsroPrevalidationTests(unittest.TestCase):
                         "iterations": [
                             {
                                 "params": [
-                                    {"arg": "protocol", "vals": ["udp"], "role": "client"},
-                                    {"arg": "gsro", "vals": ["true"], "role": "all"},
+                                    {"arg": "protocol", "val": "udp", "role": "client"},
+                                    {"arg": "gsro", "val": "true", "role": "all"},
                                 ]
                             }
                         ]
@@ -481,38 +482,14 @@ class GsroClientScriptTests(unittest.TestCase):
 class GsroServerScriptTests(unittest.TestCase):
     def test_server_discards_gsro_from_final_command(self):
         with tempfile.TemporaryDirectory(prefix="iperf-gsro-server-") as temporary:
-            temporary = Path(temporary)
-            client, binary_directory, log_path = write_client_harness(temporary)
-            del client
-            (temporary / "msgs" / "tx").mkdir(parents=True)
-
-            server = temporary / "iperf-server-start-test"
-            source = (REPO_ROOT / "iperf-server-start").read_text(encoding="utf-8")
-            source = source.replace(". /usr/bin/iperf-base", f". {temporary / 'iperf-base'}")
-            source = source.replace("sleep 10", "sleep 0")
-            server.write_text(source, encoding="utf-8")
-
-            environment = dict(
-                os.environ,
-                PATH=f"{binary_directory}:{os.environ['PATH']}",
-                id="1600",
-                IPERF3_LOG=str(log_path),
+            result, output, log_path = run_server(
+                temporary, ["--protocol", "udp", "--gsro", "false"]
             )
-            result = subprocess.run(
-                ["bash", str(server), "--protocol", "udp", "--gsro", "false"],
-                cwd=temporary,
-                env=environment,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            output = (temporary / "iperf-server-stderrout.txt").read_text(encoding="utf-8")
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("server ignores it", output)
             self.assertIn("control connection", output)
             wait_for_server_log(log_path)
-            arguments = log_path.read_text(encoding="utf-8").splitlines()
-            self.assertNotIn("--gsro", arguments)
+            self.assertNotIn("--gsro", log_path.read_text(encoding="utf-8").splitlines())
 
 
 if __name__ == "__main__":
