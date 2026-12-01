@@ -82,6 +82,13 @@ def replace_time_option(command, seconds):
     return command + f" -t {seconds}"
 
 
+def omit_seconds(command):
+    """Read the last iperf3 omit option, including passthrough overrides."""
+    pattern = r"""(?<!\S)(?:--omit(?:=|\s+)|-O\s*)(["']?)([0-9]+)\1(?!\S)"""
+    matches = re.findall(pattern, command)
+    return int(matches[-1][1]) if matches else 0
+
+
 def append_flag(command, flag):
     if re.search(r"(?<!\S)" + re.escape(flag) + r"(?!\S)", command):
         return command
@@ -220,9 +227,8 @@ def extract_metrics(data):
     lost_percent = number(received.get("lost_percent"))
     if lost_percent is None:
         lost_percent = number(legacy.get("lost_percent"))
-    packets = number(received.get("packets"))
-    if packets is None:
-        packets = number(legacy.get("packets"))
+    rx_packets = number(received.get("packets"))
+    receiver_total = rx_packets if rx_packets is not None else number(legacy.get("packets"))
     lost_packets = number(received.get("lost_packets"))
     if lost_packets is None:
         lost_packets = number(legacy.get("lost_packets"))
@@ -230,21 +236,20 @@ def extract_metrics(data):
     if runtime is None:
         runtime = number(received.get("seconds"))
     tx_packets = number(sent.get("packets"))
-    rx_packets = number(received.get("packets"))
     queues = []
     for stream in (end.get("streams") or []):
         udp = stream.get("udp") if isinstance(stream, dict) else None
         if not isinstance(udp, dict):
             continue
-        packets = number(udp.get("packets"))
+        stream_packets = number(udp.get("packets"))
         seconds = number(udp.get("seconds"))
-        if packets is None or not seconds:
+        if stream_packets is None or not seconds:
             continue
         queues.append(
             {
                 "socket": udp.get("socket"),
-                "packets": packets,
-                "pps": packets / seconds,
+                "packets": stream_packets,
+                "pps": stream_packets / seconds,
                 "bits_per_second": number(udp.get("bits_per_second")),
             }
         )
@@ -252,7 +257,7 @@ def extract_metrics(data):
         "achieved_tx_bps": tx_bps,
         "achieved_rx_bps": rx_bps,
         "lost_percent": lost_percent,
-        "packets": packets,
+        "packets": receiver_total,
         "lost_packets": lost_packets,
         "runtime": runtime,
         "tx_packets": tx_packets,
@@ -319,6 +324,7 @@ class TrialRunner(object):
         self.config = config
         self.result_file = result_file
         self.counter = 0
+        self.omit = omit_seconds(config["base_cmd"])
         self.netdev = NetdevProbe(
             config.get("netdev"),
             stats_root=config.get("netdev_stats_root", "/sys/class/net"),
@@ -333,7 +339,9 @@ class TrialRunner(object):
         command = append_flag(command, "--json")
         command = strip_format_option(command)
         command += " --bitrate " + render_rate(rate_bps)
-        timeout = max(int(runtime) + self.config["trial_timeout_grace"], int(runtime) * 2)
+        timeout = self.omit + max(
+            int(runtime) + self.config["trial_timeout_grace"], int(runtime) * 2
+        )
         netdev_before = self.netdev.snapshot()
         timed_out = False
         returncode = None
@@ -476,8 +484,8 @@ class TrialRunner(object):
         runtime = metrics.get("runtime")
         if runtime is None or abs(runtime - record["requested_runtime"]) / record["requested_runtime"] * 100.0 > config["runtime_tolerance"]:
             return "retry", "runtime-out-of-tolerance"
-        packets = metrics.get("packets")
-        if packets is None or packets <= 0:
+        receiver_total = record["packets"]
+        if receiver_total is None or receiver_total <= 0:
             return "retry", "total-receive-failure"
         if metrics.get("lost_percent") is None:
             return "retry", "missing-statistics"

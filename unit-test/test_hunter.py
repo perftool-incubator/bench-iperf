@@ -46,13 +46,19 @@ class HunterTest(unittest.TestCase):
             json.dump(values, handle)
 
     def run_hunter(
-        self, *extra, range_="8G-16G", expect_success=True, netdev=None, netdev_stats_root=None
+        self,
+        *extra,
+        range_="8G-16G",
+        expect_success=True,
+        netdev=None,
+        netdev_stats_root=None,
+        iperf_args="",
     ):
         command = [
             sys.executable,
             str(HUNTER),
             "--base-cmd",
-            f"{sys.executable} {MOCK} -c mock -p 5201 --udp",
+            f"{sys.executable} {MOCK} -c mock -p 5201 --udp {iperf_args}",
             "--bitrate-range",
             range_,
             "--trial-gap",
@@ -145,6 +151,23 @@ class HunterTest(unittest.TestCase):
         self.assertGreaterEqual(len(same_rate), 2)
         self.assertEqual(same_rate[0]["classification"], "retry")
         self.assertEqual(same_rate[1]["classification"], "pass")
+
+    def test_trial_timeout_includes_omit(self):
+        self.scenario(threshold_bps=8e9, simulate_trial_duration=True)
+        self.run_hunter(
+            "--search-time", "1",
+            "--final-time", "1",
+            "--trial-timeout-grace", "0",
+            "--no-warmup",
+            "--max-retries", "0",
+            "--max-rate", "8G",
+            iperf_args="--omit 2",
+        )
+        state = self.state()
+        self.assertEqual(state["selected_rate"], 8e9)
+        for trial in state["trials"]:
+            self.assertFalse(trial["timed_out"])
+            self.assertEqual(trial["runtime"], 1)
 
     def test_missing_receiver_json_is_retried_and_never_reused(self):
         self.scenario(
@@ -248,6 +271,10 @@ class HunterTest(unittest.TestCase):
         self.assertEqual(state["status"], "aborted")
         self.assertIn("catastrophic", state["abort_reason"])
         self.assertIsNone(state["selected_rate"])
+        for trial in state["trials"]:
+            self.assertEqual(trial["reason"], "total-receive-failure")
+            self.assertEqual(trial["packets"], 0)
+            self.assertGreater(trial["queues"][0]["packets"], 0)
 
     def test_initial_upper_bound_pass_expands_search(self):
         self.scenario(threshold_bps=100e9)

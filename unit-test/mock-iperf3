@@ -13,7 +13,7 @@ import time
 
 
 def parse_args(argv):
-    parsed = {"runtime": 10, "bitrate": 0}
+    parsed = {"runtime": 10, "bitrate": 0, "omit": 0}
     index = 0
     while index < len(argv):
         arg = argv[index]
@@ -25,6 +25,14 @@ def parse_args(argv):
             parsed["runtime"] = int(arg.split("=", 1)[1])
         elif arg.startswith("-t") and arg[2:].isdigit():
             parsed["runtime"] = int(arg[2:])
+        elif arg in ("-O", "--omit"):
+            parsed["omit"] = int(argv[index + 1])
+            index += 2
+            continue
+        elif arg.startswith("--omit="):
+            parsed["omit"] = int(arg.split("=", 1)[1])
+        elif arg.startswith("-O") and arg[2:].isdigit():
+            parsed["omit"] = int(arg[2:])
         elif arg == "--bitrate":
             parsed["bitrate"] = int(float(argv[index + 1]))
             index += 2
@@ -109,6 +117,17 @@ def build_json(rate, runtime, mode, scenario):
         "start": {"connected": [{"local_host": "mock", "remote_host": "mock"}]},
         "intervals": intervals,
         "end": {
+            "streams": [
+                {
+                    "udp": {
+                        "socket": 5,
+                        "seconds": seconds,
+                        "packets": packets_sent,
+                        "bits_per_second": achieved,
+                        "sender": True,
+                    }
+                }
+            ],
             "sum_sent": {
                 "start": 0.0,
                 "end": seconds,
@@ -165,6 +184,8 @@ def main():
     if mode == "timeout":
         time.sleep(runtime + 5)
         return 0
+    if scenario.get("simulate_trial_duration"):
+        time.sleep(runtime + args["omit"])
     if mode == "missing_json":
         print("this is not json")
         return 0
