@@ -285,14 +285,100 @@ class HunterTest(unittest.TestCase):
         self.assertIn(20e9, rates)
         self.assertIn(40e9, rates)
         self.assertEqual(state["selected_rate"], 40e9)
+        phases = [(trial["phase"], trial["requested_rate"]) for trial in state["trials"]]
+        self.assertEqual(phases[-4:], [
+            ("search", 20e9), ("final-validation", 20e9),
+            ("search", 40e9), ("final-validation", 40e9),
+        ])
+
+    def test_failed_initial_validation_returns_to_sniff_and_search(self):
+        self.scenario(threshold_by_runtime={"30": 9e9}, threshold_bps=100e9)
+        self.run_hunter(
+            "--max-rate", "20G", "--no-warmup", "--sniff-runtime", "2",
+            "--search-granularity", "10", range_="8G-10G",
+        )
+        trials = self.state()["trials"]
+        self.assertEqual(
+            [(trial["phase"], trial["requested_rate"], trial["classification"]) for trial in trials],
+            [
+                ("bootstrap", 8e9, "pass"),
+                ("sniff", 10e9, "pass"),
+                ("search", 10e9, "pass"),
+                ("final-validation", 10e9, "fail"),
+                ("sniff", 9e9, "pass"),
+                ("search", 9e9, "pass"),
+                ("final-validation", 9.5e9, "fail"),
+                ("sniff", 8.55e9, "pass"),
+                ("search", 8.55e9, "pass"),
+                ("final-validation", 9.025e9, "fail"),
+                ("sniff", 8.1225e9, "pass"),
+                ("search", 8.1225e9, "pass"),
+                ("final-validation", 8.57375e9, "pass"),
+            ],
+        )
+
+    def test_failed_sniff_lowers_bound_without_running_search_at_that_rate(self):
+        self.scenario(threshold_by_runtime={"2": 9e9}, threshold_bps=100e9)
+        self.run_hunter(
+            "--no-warmup", "--sniff-runtime", "2", "--search-granularity", "10",
+            range_="8G-10G",
+        )
+        trials = self.state()["trials"]
+        self.assertEqual(
+            [(trial["phase"], trial["requested_rate"]) for trial in trials],
+            [
+                ("bootstrap", 8e9), ("sniff", 10e9), ("sniff", 8e9),
+                ("search", 8e9), ("sniff", 9e9), ("search", 9e9),
+                ("final-validation", 9.5e9),
+            ],
+        )
+
+    def test_shared_runtime_and_diagnostic_repeat_preserve_selected_trial(self):
+        self.scenario(
+            threshold_bps=100e9,
+            faults=[{"rate": 10e9, "occurrence": 4, "mode": "rc_error"}],
+        )
+        self.run_hunter(
+            "--no-warmup", "--sniff-runtime", "2", "--search-runtime", "5",
+            "--validation-runtime", "10", "--uniform-trial-runtime", "7",
+            "--disable-upward-search", "--max-rate", "20G", "--repeat-final-validation",
+            range_="8G-10G",
+        )
+        state = self.state()
+        self.assertEqual(state["selected_rate"], 10e9)
+        self.assertEqual(
+            [(trial["phase"], trial["requested_runtime"]) for trial in state["trials"]],
+            [
+                ("bootstrap", 7), ("sniff", 2), ("search", 7),
+                ("final-validation", 7), ("repeat-validation", 7),
+            ],
+        )
+        self.assertEqual(state["trials"][-1]["classification"], "retry")
+        self.assertEqual(state["selected_trial_number"], state["trials"][-2]["number"])
+
+    def test_rate_tolerance_retry_exhaustion_follows_configured_action(self):
+        self.scenario(
+            threshold_bps=100e9, faults=[{"rate": 10e9, "mode": "low_tx"}],
+        )
+        code, _ = self.run_hunter(
+            "--no-warmup", "--max-retries", "0", range_="8G-10G", expect_success=False,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("retry limit reached", self.state()["abort_reason"])
+        self.run_hunter(
+            "--no-warmup", "--max-retries", "0", "--rate-tolerance-failure", "fail",
+            range_="8G-10G",
+        )
+        self.assertLess(self.state()["selected_rate"], 10e9)
 
     def test_initial_upper_bound_is_capped_before_bisection(self):
         self.scenario(threshold_bps=9e9)
         self.run_hunter("--max-rate", "10G", "--no-warmup")
         rates = [call["rate"] for call in self.calls()]
-        self.assertEqual(rates[:3], [8e9, 10e9, 9e9])
+        self.assertEqual(rates[:4], [8e9, 10e9, 8e9, 9e9])
         self.assertLessEqual(max(rates), 10e9)
-        self.assertEqual(self.state()["selected_rate"], 9e9)
+        self.assertLessEqual(self.state()["selected_rate"], 9e9)
+        self.assertGreaterEqual(self.state()["selected_rate"], 8.91e9)
 
     def test_passing_max_rate_caps_selected_rate(self):
         self.scenario(threshold_bps=16e9)
@@ -437,7 +523,8 @@ class HunterTest(unittest.TestCase):
         if not toolbox:
             self.skipTest("toolbox/CDMMetrics not available")
         self.scenario(always_mode="zero_rx")
-        self.run_hunter(expect_success=False)
+        self.run_hunter("--no-warmup", "--max-retries", "0", expect_success=False)
+        self.assertEqual(len(self.state()["trials"]), 1)
         environment = dict(os.environ)
         environment["PYTHONPATH"] = toolbox
         completed = subprocess.run(

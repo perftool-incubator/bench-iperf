@@ -189,7 +189,7 @@ fixed `--bitrate`) plus a `--max-loss-pct` limit:
           { "arg": "time",            "vals": ["30"] },
           { "arg": "bitrate-range",   "vals": ["100M-2500M"] },
           { "arg": "max-loss-pct",    "vals": ["0.1"], "role": "client" },
-          { "arg": "hunt-probe-time", "vals": ["8"],   "role": "client" },
+          { "arg": "search-runtime",  "vals": ["8"],   "role": "client" },
           { "arg": "hunt-confirm-attempts", "vals": ["1"], "role": "client" }
         ]
       }
@@ -198,31 +198,36 @@ fixed `--bitrate`) plus a `--max-loss-pct` limit:
 }
 ```
 
-> **These hunt knobs are client-side.** `max-loss-pct`, `hunt-probe-time`, and
-> `hunt-confirm-attempts` only affect the client's search/confirm loop; the server
-> never acts on them. mv-params default an unroled arg to the **client**, so they
-> already reach only the client — the explicit `"role": "client"` above just makes
-> that intent clear. Do **not** give them `"role": "all"`: the server's option
-> parser doesn't know them and would abort. (`bitrate-range` is `role: all`
-> because the server runtime reads it, although post-processing can also detect
-> a hunt from multiple client trial markers.)
-
-All hunt knobs are optional; the minimal invocation above needs none of them.
-The newer state-machine knobs (also client-side) are:
+The controls below and `max-loss-pct` are client-side. Use `role: client`
+for them in Crucible mv-params. Only `bitrate-range` is required to enable the
+hunt.
 
 | Arg | Default | Purpose |
 |-----|---------|---------|
-| `hunter-warmup-time` | 10 | warmup trial runtime in seconds |
-| `hunter-no-warmup` | false | skip the warmup trial |
-| `hunter-max-retries` | 2 | retries per trial for inconclusive results |
-| `hunter-trial-gap` | 1 | seconds between retries |
-| `hunter-granularity` | 1 | search/final-validation step in percent |
-| `hunter-min-rate` | range low | nonzero floor that must pass |
-| `hunter-max-rate` | range high | cap for upward search |
-| `hunter-rate-tolerance` | 5 | allowed achieved-vs-requested TX rate gap, percent |
-| `hunter-runtime-tolerance` | 5 | allowed runtime deviation, percent |
+| `warmup-trial` | ON | run a warmup trial |
+| `warmup-trial-runtime` | 10 | warmup duration in seconds |
+| `sniff-runtime` | 0 | optional short trial before each search trial, in seconds |
+| `search-runtime` | 8 | search trial duration in seconds |
+| `validation-runtime` | `time` | final validation duration in seconds |
+| `uniform-trial-runtime` | 0 | use one duration for search and validation when nonzero |
+| `search-granularity` | 1 | percent used to test convergence and step down after a failure |
+| `min-rate` | range low | nonzero floor that must pass preflight, in bits/sec with optional K/M/G/T suffix. Zero uses the range low |
+| `max-rate` | range high | cap for upward search, in the same units as `min-rate` |
+| `disable-upward-search` | OFF | keep the initial upper rate as the cap |
+| `max-retries` | 2 | retries per trial for inconclusive results |
+| `trial-gap` | 1 | seconds between all trial attempts |
+| `rate-tolerance` | 5 | allowed achieved-vs-requested TX rate gap, percent |
+| `rate-tolerance-failure` | quit | action after retry exhaustion for TX-rate mismatch, `fail` or `quit` |
+| `runtime-tolerance` | 5 | allowed runtime deviation, percent |
+| `hunt-confirm-attempts` | 1 | required passes at each validation candidate |
+| `repeat-final-validation` | OFF | collect one extra trial at the selected rate for diagnostics |
 | `hunter-netdev` | `ifname` | egress interface for optional wire-side stats |
 | `hunter-ethtool-stats` | false | also sample numeric `ethtool -S` driver counters |
+
+Existing `hunt-probe-time`, `hunter-warmup-time`, `hunter-no-warmup`,
+`hunter-granularity`, `hunter-min-rate`, `hunter-max-rate`,
+`hunter-max-retries`, `hunter-trial-gap`, `hunter-rate-tolerance`, and
+`hunter-runtime-tolerance` values are still accepted.
 
 #### How it works: phases and trial classification
 
@@ -231,29 +236,35 @@ trial, executed with `--json` and recorded in that trial's own artifact
 (`iperf-trial-N.json` / `iperf-trial-N.log`). The hunter never parses a
 cumulative human-readable log.
 
-1. **Warmup** (optional, `hunter-warmup-time`, default 10s) — primes the
-   generator and receiver. Warmup loss is ignored for search decisions, but a
-   control/process failure or a total receive failure is still retried.
-2. **Search** — bootstrap a nonzero passing floor (abort with a catastrophic
-   receive error if the floor cannot pass), extend the upper bound upward while
-   it passes and `--hunter-max-rate` allows, then bisect at the short search
-   runtime (`hunt-probe-time`, default 8s) down to `--hunter-granularity`
-   (default 1%). A pass above a rate that later fails is removed as a
-   false positive.
-3. **Final validation** — the selected rate is re-run at the full `time`
-   (`hunt-confirm-attempts` passes). A failed validation steps down by the
-   granularity and revalidates; only a validated trial can be published.
+1. **Warmup and preflight.** Optional warmup primes the endpoints. The preflight
+   must establish a passing nonzero floor before the search starts. Warmup loss
+   has no effect on the bounds. Control failures and zero receive counts can
+   still cause an abort.
+2. **Sniff and search.** Start at the range high, subject to `max-rate`. With
+   `sniff-runtime` enabled, a failed sniff lowers the bound and a passing sniff
+   leads to a search trial at that rate. Search trials bisect the bracket and
+   invalidate recorded passes at or above a rate that subsequently fails.
+3. **Validation.** When the next midpoint is closer than `search-granularity`,
+   validate that midpoint. If the passing search rate is already at the floor,
+   confirm the floor itself. As in trafficgen, a validated initial
+   rate permits doubling up to `max-rate` if upward search is enabled. A
+   failed validation steps down by the granularity and returns to sniff/search.
+   A successful validation that completes the hunt supplies the reported
+   measurement. An optional diagnostic repeat leaves the selected trial intact.
+
+Rickshaw lets hunts finish their outcome-dependent trial sequence with no fixed
+roadblock timeout. Each iperf3 trial still has a process timeout.
 
 Each trial is classified:
 
 | Classification | Meaning |
 |----------------|---------|
-| `pass`         | valid runtime, TX rate within `--hunter-rate-tolerance`, loss within `--max-loss-pct` |
+| `pass`         | valid runtime, TX rate within `--rate-tolerance`, loss within `--max-loss-pct` |
 | `fail`         | valid trial whose loss exceeds `--max-loss-pct` |
 | `retry`        | timeout, early exit, missing/invalid stats, achieved TX rate outside tolerance, runtime outside tolerance, or zero packets received |
 | `abort`        | repeated control-plane failure, repeated missing receiver data, or repeated total receive failure at the floor |
 
-Transient results are retried up to `--hunter-max-retries` (default 2) without
+Transient results are retried up to `--max-retries` (default 2) without
 moving the search bounds. Repeated catastrophic failures abort the hunt with a
 clear reason instead of ever reporting a low or zero rate.
 
@@ -276,37 +287,14 @@ or the floor fails catastrophically), it writes `status: "aborted"` in
 a result. A failed sample is dropped from the aggregate; if every sample fails,
 revisit the range/`--max-loss-pct` or the generator ceiling.
 
-#### Choosing `hunt-probe-time` (why 8s is a safe default)
+#### Choosing `search-runtime` (why 8s is a safe default)
 
-The probe duration is a **search-speed vs. probe-fidelity** tradeoff, and the
-design deliberately **decouples probe fidelity from result correctness**:
-
-- A probe's only job is to steer the binary search **direction** (does this rate
-  lose or not). The search bounds tolerate an occasional wrong probe — the next
-  step re-narrows around it.
-- The **final validation** re-runs the found rate at the **full** `time` and is
-  the sole authority for the published number. So a search trial that is too
-  optimistic (a short run under-reporting sustained loss) does **not** publish a
-  bad rate: final validation at that rate fails, the hunter steps down by the
-  granularity and revalidates, and if nothing validates the sample fails rather
-  than publishing an over-threshold result.
-
-`8s` is chosen as a floor above UDP steady-state: single-stream UDP needs a few
-seconds to ramp and fill buffers, so probes shorter than ~5s read transients, not
-sustained loss. 8s (plus `omit`) clears that ramp while keeping the search fast.
-
-Raising `hunt-probe-time` helps **only when the sender produces a repeatable
-rate** and you are resolving a genuine, sharp loss cliff — a longer probe then
-averages over more of a *stable* signal. It does **not** cure a generator whose
-per-run output itself varies: multithreaded iperf3 (3.16+) single-stream UDP can
-swing run-to-run (different worker-thread/core placement) regardless of probe
-length, so a 30s probe is no more decisive than an 8s one. When the generator is
-that noisy, probe duration is the wrong lever — the search may land differently
-each run, but correctness is still protected: a bad rate fails final validation
-and the sample fails rather than publishing. If you need repeatable hunt *values*,
-stabilize the generator itself; lengthening the probe will not do it. The cost of
-leaving `hunt-probe-time` low is at worst a wasted confirm / failed sample, never
-a wrong published rate.
+Search trials steer the bracket and `validation-runtime` sets the duration
+used to confirm a rate. The default 8-second search trial gives UDP time to
+ramp and fill buffers. Increase `search-runtime` if loss depends on a longer
+measurement window, or use `uniform-trial-runtime` to give search and
+validation the same window. A separate, shorter `sniff-runtime` can reject
+clearly failing rates before a full search trial.
 
 #### Final-validation passes (K) and the K=1 default
 
@@ -315,13 +303,10 @@ a wrong published rate.
 - **K>1:** repeat final validation at the same rate K times and require every
   pass to succeed. Useful only where a single long run is noisy.
 
-> **Important — K must be 1 for multi-pair / scale-out runs.** Each pod pair
-> hunts independently. With K>1 the number of full-duration runs is variable and
-> per-pair jitter can make different pairs select **non-overlapping** wall-clock
-> windows. The benchmark's shared measurement period is the intersection of all
-> pairs' winning windows, so misaligned winners collapse it to zero and the
-> aggregate throughput reports **0**. With K=1 every pair runs exactly one
-> full-duration validation, so all winning windows coincide.
+> Use one confirmation per candidate for multi-pair runs. Each pair hunts
+> independently, and the shared measurement period is the intersection of the
+> selected trials. Even with one confirmation per candidate, pairs can take
+> different search paths, so check that their measurement windows overlap.
 
 #### Caveat: generator-bound ceilings
 
@@ -329,7 +314,7 @@ Hunter mode keys off **loss**, and it assumes iperf3 can actually generate the
 requested rate. If the sender is CPU/pps-bound below the range (e.g. small
 `--length` single-stream UDP tops out near ~1 Gbps per core), *achieved* never
 reaches *requested*. The hunter detects that: an achieved TX rate more than
-`--hunter-rate-tolerance` (default 5%) from the request is classified `retry`,
+`--rate-tolerance` (default 5%) from the request is classified `retry`,
 not `pass`, so the search does not credit the generator ceiling as a passing
 rate. At the floor this aborts with a "generator cannot reach the floor" error.
 With `--udp-fanout`/GSO the sender-side limit is much higher. To hunt a real
@@ -384,7 +369,7 @@ diagnosed when the submitted-vs-received gap does not explain a result.
 
 The hunter never credits a rate the sender did not deliver:
 
-- An achieved TX rate more than `--hunter-rate-tolerance` from the request is
+- An achieved TX rate more than `--rate-tolerance` from the request is
   `retry`, never `pass`, so a queue wall cannot be mistaken for a passing rate.
 - When iperf3 prints its `cannot sustain the requested rate` warning (asked,
   delivered, percent short, `socket-buffer-full events`, `submissions`), the

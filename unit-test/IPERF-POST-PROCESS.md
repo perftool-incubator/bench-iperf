@@ -245,9 +245,9 @@ END-TS-0 1779563542.253489588
 ### Trial detection and selection
 
 The client result contains one `BEGIN-TS-N`/`END-TS-N` block per sequential hunt
-trial. The post-processor splits those blocks, records their timestamps, and
-detects hunting from multiple trial markers even when the server post-processor
-is invoked without `--bitrate-range`.
+trial. The post-processor splits those blocks and records their timestamps.
+The hunter header identifies even a one-trial hunt. Multiple trial markers
+also identify legacy hunts when `--bitrate-range` is absent.
 
 For current hunts, both sides read the client's `hunter.json`. When its status
 is `success`, `selected_trial_number` identifies the final-validation trial

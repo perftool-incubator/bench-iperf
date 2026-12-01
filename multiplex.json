@@ -29,23 +29,38 @@
         },
         "positive_integer": {
             "description": "a whole number greater than 0",
-            "args": [ "length", "time", "omit", "num-peers", "nthreads", "hunt-probe-time", "hunt-confirm-attempts", "hunter-warmup-time", "hunter-max-retries", "udp-fanout", "rx-affinity" ],
+            "args": [ "length", "time", "omit", "num-peers", "nthreads", "hunt-probe-time", "hunt-confirm-attempts", "hunter-warmup-time", "search-runtime", "validation-runtime", "warmup-trial-runtime", "udp-fanout", "rx-affinity" ],
             "vals": "[1-9][0-9]*"
+        },
+        "nonnegative_integer": {
+            "description": "a whole number greater than or equal to 0",
+            "args": [ "sniff-runtime", "uniform-trial-runtime", "max-retries", "hunter-max-retries" ],
+            "vals": "^[0-9]+$"
         },
         "bitrate": {
             "description": "number (can be 0) optionally followed by a letter",
-            "args": [ "bitrate", "hunter-min-rate", "hunter-max-rate" ],
+            "args": [ "bitrate" ],
             "vals": "[0-9]*[GMKgmk]*"
+        },
+        "hunter_rate": {
+            "description": "aggregate bitrate with an optional K, M, G or T suffix",
+            "args": [ "min-rate", "max-rate", "hunter-min-rate", "hunter-max-rate" ],
+            "vals": "^[0-9]+(\\.[0-9]+)?[KMGTkmgt]?$"
         },
         "positive_float": {
             "description": "any positive floating point value",
-            "args": [ "max-loss-pct", "hunter-trial-gap", "hunter-granularity", "hunter-rate-tolerance", "hunter-runtime-tolerance" ],
+            "args": [ "max-loss-pct", "trial-gap", "rate-tolerance", "runtime-tolerance", "hunter-trial-gap", "hunter-rate-tolerance", "hunter-runtime-tolerance" ],
             "vals": [ "^([1-9][0-9]*\\.?[0-9]*)|(0?\\.[0-9]+)|(0)$" ]
         },
         "host-or-ip": {
             "description" : "a hostname or IP address",
             "args": [ "remotehost" ],
             "vals": ".+"
+        },
+        "search_granularity": {
+            "description": "positive percentage used for search convergence",
+            "args": [ "search-granularity", "hunter-granularity" ],
+            "vals": "^([1-9][0-9]*(\\.[0-9]+)?|0?\\.[0-9]*[1-9][0-9]*)$"
         },
 	    "non-empty-string": {
 	        "description": "any non-empty string",
@@ -65,7 +80,7 @@
         "size_KMG_range" : {
             "description" : "a range of size_KMG",
             "args" : [ "bitrate-range" ],
-            "vals" : "[0-9]*[KMG]\\-[0-9]*[KMG]"
+            "vals" : "^[0-9]+(\\.[0-9]+)?[KMGTkmgt]?-[0-9]+(\\.[0-9]+)?[KMGTkmgt]?$"
         },
         "fanout-affinity": {
             "description": "comma-separated CPU numbers or ranges, one per fan-out worker",
@@ -76,6 +91,16 @@
             "description": "hunter boolean flags",
             "args": [ "hunter-no-warmup", "hunter-ethtool-stats" ],
             "vals": "^true$|^false$"
+        },
+        "hunter_on_off": {
+            "description": "enable or disable a hunter phase or search behavior",
+            "args": [ "warmup-trial", "disable-upward-search", "repeat-final-validation" ],
+            "vals": "^(ON|OFF|true|false)$"
+        },
+        "rate_tolerance_failure": {
+            "description": "action after retries for an achieved-rate tolerance failure",
+            "args": [ "rate-tolerance-failure" ],
+            "vals": "^(fail|quit)$"
         }
     }
 }

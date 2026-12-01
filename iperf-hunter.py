@@ -16,6 +16,7 @@ That block is rendered from the trial JSON, never read back by the hunter.
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -49,9 +50,10 @@ def parse_rate(text):
         raise HunterError(f"invalid rate '{text}' (expected e.g. 9500M or 1G)")
     value = float(match.group(1))
     unit = match.group(2).upper()
-    if value <= 0:
+    bps = value * UNIT_BPS.get(unit, 1)
+    if not math.isfinite(bps) or round(bps) < 1:
         raise HunterError(f"rate must be positive, got '{text}'")
-    return int(round(value * UNIT_BPS.get(unit, 1)))
+    return int(round(bps))
 
 
 def render_rate(bps):
@@ -71,7 +73,10 @@ def parse_range(text):
     if "-" not in text:
         raise HunterError(f"invalid bitrate range '{text}' (expected LOW-HIGH, e.g. 1G-10G)")
     low, high = text.split("-", 1)
-    return parse_rate(low), parse_rate(high)
+    low, high = parse_rate(low), parse_rate(high)
+    if high < low:
+        raise HunterError("bitrate range ends below its floor")
+    return low, high
 
 
 def replace_time_option(command, seconds):
@@ -509,6 +514,7 @@ class Hunter(object):
         self.status = "running"
         self.abort_reason = None
         self.selected = None
+        self.selected_trial = None
         self.selection_reason = None
         self.passes = {}
         self.pruned = []
@@ -558,14 +564,14 @@ class Hunter(object):
 
     def trial_with_retries(self, rate, runtime, phase):
         """Run a trial, retrying transient/inconclusive results."""
-        attempts = self.config["max_retries"] + 1
-        last = None
+        attempts = 1 if phase == "repeat-validation" else self.config["max_retries"] + 1
         for attempt in range(1, attempts + 1):
+            if self.trials and self.config["trial_gap"]:
+                time.sleep(self.config["trial_gap"])
             trial = self.runner.run(rate, runtime, phase, attempt)
             trial["retry_count"] = attempt - 1
             self.record(trial)
-            last = trial
-            if trial["classification"] in ("pass", "fail"):
+            if phase == "repeat-validation" or trial["classification"] in ("pass", "fail"):
                 self.control_failures = 0
                 return trial
             if trial["reason"] == "total-receive-failure":
@@ -581,9 +587,13 @@ class Hunter(object):
                         % (rate, trial["reason"])
                     )
                 self.abort("repeated control-plane/receiver failure: %s" % trial["reason"])
-            if trial["classification"] == "retry" and attempt < attempts:
-                time.sleep(self.config["trial_gap"])
-        return last
+        if (
+            phase not in ("bootstrap", "warmup")
+            and trial["reason"].startswith("achieved-rate-out-of-tolerance")
+            and self.config["rate_tolerance_failure"] == "quit"
+        ):
+            self.abort("retry limit reached: " + trial["reason"])
+        return trial
 
     def warmup(self):
         if not self.config["warmup_enabled"]:
@@ -592,12 +602,9 @@ class Hunter(object):
             self.config["floor"], self.config["warmup_time"], "warmup"
         )
 
-    def search(self):
+    def bootstrap(self):
         config = self.config
         floor = config["floor"]
-        ceiling = config["ceiling"]
-        max_rate = config["max_rate"]
-
         bootstrap = self.trial_with_retries(floor, config["search_time"], "bootstrap")
         if bootstrap["classification"] != "pass":
             if bootstrap.get("queue_limited"):
@@ -624,46 +631,7 @@ class Hunter(object):
                 "after %d retries (%s)"
                 % (render_human_rate(floor), config["max_retries"], bootstrap["reason"])
             )
-        self.passes[floor] = bootstrap
-
-        # Find the first failing upper bound, extending upward while the bound
-        # passes and the configured maximum allows it.
-        upper_trial = bootstrap
-        if ceiling > floor:
-            upper_trial = self.trial_with_retries(ceiling, config["search_time"], "search")
-        while upper_trial["classification"] == "pass":
-            self.passes[ceiling] = upper_trial
-            if ceiling >= max_rate:
-                log(
-                    "upper bound %s passes and no higher rate is configured; "
-                    "hunting is capped here" % render_human_rate(ceiling)
-                )
-                return ceiling
-            ceiling = min(max_rate, max(ceiling * 2, ceiling + 1))
-            log("upper bound passed; extending search to %s" % render_human_rate(ceiling))
-            upper_trial = self.trial_with_retries(
-                ceiling, config["search_time"], "search"
-            )
-        high = ceiling
-        self.prune_above(high)
-
-        low = floor
-        while high > low and (high - low) / float(low) * 100.0 > config["granularity"]:
-            middle = int(round((low + high) / 2.0))
-            if middle <= low or middle >= high:
-                break
-            trial = self.trial_with_retries(middle, config["search_time"], "search")
-            if trial["classification"] == "pass":
-                self.passes[middle] = trial
-                low = middle
-            else:
-                self.prune_above(middle)
-                high = middle
-            log(
-                "bracket: low=%s high=%s"
-                % (render_human_rate(low), render_human_rate(high))
-            )
-        return low
+        return bootstrap
 
     def prune_above(self, failed_rate):
         for rate in sorted(self.passes):
@@ -671,44 +639,100 @@ class Hunter(object):
                 self.pruned.append(rate)
                 del self.passes[rate]
 
-    def validate(self):
+    def lower_rate(self, rate):
+        step = max(1, int(rate * self.config["granularity"] / 100))
+        return max(self.config["floor"], rate - step)
+
+    def search_trial(self, rate):
+        sniff_time = self.config["sniff_time"]
+        if sniff_time:
+            sniff = self.trial_with_retries(rate, sniff_time, "sniff")
+            if sniff["classification"] != "pass":
+                return sniff
+        return self.trial_with_retries(rate, self.config["search_time"], "search")
+
+    def validate(self, rate):
+        for _ in range(self.config["final_validation_passes"]):
+            trial = self.trial_with_retries(rate, self.config["final_time"], "final-validation")
+            if trial["classification"] != "pass":
+                break
+        return trial
+
+    def search(self, bootstrap):
         config = self.config
         floor = config["floor"]
-        rate = max(self.passes, default=floor)
+        initial_rate = config["ceiling"]
+        high = initial_rate
+        rate = initial_rate
+        validating = False
+        initial_trial = bootstrap if rate == floor and not config["sniff_time"] else None
+
+        # Follow trafficgen: a passing initial search probe advances to
+        # validation, and only a validated initial rate can expand the search.
         while True:
-            all_passed = True
-            for pass_number in range(1, config["final_validation_passes"] + 1):
-                trial = self.trial_with_retries(
-                    rate, config["final_time"], "final-validation"
+            if validating:
+                trial = self.validate(rate)
+                if trial["classification"] == "pass":
+                    if (
+                        rate != initial_rate
+                        or rate >= config["max_rate"]
+                        or config["disable_upward_search"]
+                    ):
+                        self.selected = rate
+                        self.selected_trial = trial["number"]
+                        self.selection_reason = (
+                            "passed %d final-validation run(s) at %ds after search"
+                            % (config["final_validation_passes"], config["final_time"])
+                        )
+                        if config["repeat_final_validation"]:
+                            self.trial_with_retries(rate, config["final_time"], "repeat-validation")
+                        return
+                    initial_rate = min(config["max_rate"], rate * 2)
+                    log("initial rate validated; extending search to %s" % render_human_rate(initial_rate))
+                    self.passes.clear()
+                    high = rate = initial_rate
+                else:
+                    if rate == floor:
+                        self.abort("no rate passed final validation at or above the configured floor")
+                    self.prune_above(rate)
+                    high = rate
+                    rate = self.lower_rate(rate)
+                    log("final validation failed; resuming search at %s" % render_human_rate(rate))
+                validating = False
+                continue
+
+            trial = initial_trial or self.search_trial(rate)
+            initial_trial = None
+            if trial["classification"] == "pass":
+                self.passes[rate] = trial
+                next_rate = (rate + high) // 2
+                validating = (
+                    next_rate == rate
+                    or (next_rate - rate) / rate * 100 < config["granularity"]
                 )
-                if trial["classification"] != "pass":
-                    all_passed = False
-                    break
-            if all_passed:
-                self.selected = rate
-                self.selection_reason = (
-                    "passed %d final-validation run(s) at %ds after search"
-                    % (config["final_validation_passes"], config["final_time"])
-                )
-                return
-            if rate == floor:
-                break
-            reduced_rate = int(rate * (1.0 - config["granularity"] / 100.0))
-            next_rate = max(floor, min(rate - 1, reduced_rate))
-            log(
-                "final validation failed at %s; stepping down to %s"
-                % (render_human_rate(rate), render_human_rate(next_rate))
-            )
-            rate = next_rate
-        self.abort("no rate passed final validation at or above the configured floor")
+                # Trafficgen validates the next midpoint once the gap is
+                # small enough. At the floor, confirm the minimum itself.
+                if not validating or rate != floor:
+                    rate = next_rate
+            else:
+                if rate == floor:
+                    self.abort("search floor no longer passes: " + trial["reason"])
+                self.prune_above(rate)
+                high = rate
+                # A new trafficgen bracket has no passing search candidate.
+                # The iperf preflight only checks that the floor is viable.
+                low = max(self.passes, default=0)
+                next_rate = max(floor, (low + rate) // 2)
+                if (rate - next_rate) / rate * 100 < config["granularity"]:
+                    next_rate = self.lower_rate(rate)
+                rate = next_rate
 
     def run(self):
         try:
             if os.path.exists(self.config["result_file"]):
                 os.remove(self.config["result_file"])
             self.warmup()
-            self.search()
-            self.validate()
+            self.search(self.bootstrap())
             self.status = "success"
         except HunterError as error:
             if self.status != "aborted":
@@ -726,7 +750,7 @@ class Hunter(object):
             "status": self.status,
             "abort_reason": self.abort_reason,
             "config": config,
-            "selected_trial_number": None,
+            "selected_trial_number": self.selected_trial,
             "selected_rate": self.selected,
             "selection_reason": self.selection_reason,
             "trials": self.trials,
@@ -740,19 +764,6 @@ class Hunter(object):
                 "before the network loss knee. Increase --udp-fanout (or "
                 "--length) and re-hunt to find the real network ceiling."
             )
-        if self.selected is not None:
-            selected_trial = None
-            for trial in reversed(self.trials):
-                if (
-                    trial["phase"] == "final-validation"
-                    and trial["classification"] == "pass"
-                    and trial["requested_rate"] == self.selected
-                ):
-                    selected_trial = trial
-                    break
-            state["selected_trial_number"] = (
-                selected_trial["number"] if selected_trial else None
-            )
         write_atomic(self.config["state_file"], json.dumps(state, indent=2) + "\n")
 
 
@@ -763,21 +774,27 @@ def build_parser():
     parser.add_argument("--bitrate-range", required=True,
                         help="search range LOW-HIGH, e.g. 1G-10G")
     parser.add_argument("--max-loss-pct", type=float, default=0.0)
-    parser.add_argument("--search-time", type=int, default=8)
-    parser.add_argument("--final-time", type=int, default=None)
-    parser.add_argument("--warmup-time", type=int, default=10)
-    parser.add_argument("--no-warmup", action="store_true")
+    parser.add_argument("--sniff-runtime", type=int, default=0)
+    parser.add_argument("--search-runtime", "--search-time", dest="search_time", type=int, default=8)
+    parser.add_argument("--validation-runtime", "--final-time", dest="final_time", type=int)
+    parser.add_argument("--uniform-trial-runtime", type=int, default=0)
+    parser.add_argument("--warmup-trial-runtime", "--warmup-time", dest="warmup_time", type=int, default=10)
+    parser.add_argument("--warmup-trial", dest="warmup_enabled", action="store_true", default=True)
+    parser.add_argument("--no-warmup", dest="warmup_enabled", action="store_false")
     parser.add_argument("--max-retries", type=int, default=2)
     parser.add_argument("--trial-gap", type=float, default=1.0)
-    parser.add_argument("--granularity", type=float, default=1.0,
+    parser.add_argument("--search-granularity", "--granularity", dest="granularity", type=float, default=1.0,
                         help="search granularity in percent")
     parser.add_argument("--min-rate", default=None)
     parser.add_argument("--max-rate", default=None)
+    parser.add_argument("--disable-upward-search", action="store_true")
     parser.add_argument("--rate-tolerance", type=float, default=5.0,
                         help="achieved TX rate tolerance in percent")
     parser.add_argument("--runtime-tolerance", type=float, default=5.0,
                         help="trial runtime tolerance in percent")
+    parser.add_argument("--rate-tolerance-failure", choices=("fail", "quit"), default="quit")
     parser.add_argument("--final-validation-passes", type=int, default=1)
+    parser.add_argument("--repeat-final-validation", action="store_true")
     parser.add_argument("--trial-timeout-grace", type=int, default=30)
     parser.add_argument("--netdev", default=None,
                         help="sender egress interface for optional wire-side stats")
@@ -793,27 +810,43 @@ def main():
     args = build_parser().parse_args()
     try:
         begin, end = parse_range(args.bitrate_range)
-        floor = max(begin, parse_rate(args.min_rate)) if args.min_rate else begin
+        floor = max(begin, parse_rate(args.min_rate)) if args.min_rate not in (None, "0") else begin
         max_rate = parse_rate(args.max_rate) if args.max_rate else end
         if max_rate < floor:
             raise HunterError("max rate is below the search floor")
+        if (
+            min(args.search_time, args.warmup_time, args.final_validation_passes) < 1
+            or args.final_time is not None and args.final_time < 1
+        ):
+            raise HunterError("search, validation, warmup runtimes and validation passes must be positive")
+        if min(args.sniff_runtime, args.uniform_trial_runtime, args.max_retries, args.trial_timeout_grace) < 0:
+            raise HunterError("sniff and uniform runtimes, retries and timeout grace must be nonnegative")
+        if not 0 < args.granularity <= 100:
+            raise HunterError("search granularity must be greater than 0 and at most 100 percent")
+        if not math.isfinite(args.trial_gap) or args.trial_gap < 0:
+            raise HunterError("trial gap must be finite and nonnegative")
         config = {
             "base_cmd": args.base_cmd,
             "range": {"begin": begin, "end": end},
             "floor": floor,
             "ceiling": max(floor, min(end, max_rate)),
             "max_rate": max_rate,
+            "disable_upward_search": args.disable_upward_search,
             "max_loss_pct": args.max_loss_pct,
-            "search_time": args.search_time,
-            "final_time": args.final_time or max(args.search_time, 30),
-            "warmup_enabled": not args.no_warmup,
+            "sniff_time": args.sniff_runtime,
+            "search_time": args.uniform_trial_runtime or args.search_time,
+            "final_time": args.uniform_trial_runtime or args.final_time or max(args.search_time, 30),
+            "uniform_trial_runtime": args.uniform_trial_runtime,
+            "warmup_enabled": args.warmup_enabled,
             "warmup_time": args.warmup_time,
             "max_retries": args.max_retries,
             "trial_gap": args.trial_gap,
             "granularity": args.granularity,
             "rate_tolerance": args.rate_tolerance,
             "runtime_tolerance": args.runtime_tolerance,
+            "rate_tolerance_failure": args.rate_tolerance_failure,
             "final_validation_passes": args.final_validation_passes,
+            "repeat_final_validation": args.repeat_final_validation,
             "trial_timeout_grace": args.trial_timeout_grace,
             "netdev": args.netdev,
             "netdev_stats_root": args.netdev_stats_root,
@@ -821,15 +854,21 @@ def main():
             "state_file": args.state_file,
             "result_file": args.result_file,
             "defaults": {
+                "sniff_time": 0,
                 "search_time": 8,
                 "final_time": "max(search-time, 30)",
+                "uniform_trial_runtime": 0,
+                "warmup_enabled": True,
                 "warmup_time": 10,
+                "disable_upward_search": False,
                 "max_retries": 2,
                 "trial_gap": 1.0,
                 "granularity": 1.0,
                 "rate_tolerance": 5.0,
+                "rate_tolerance_failure": "quit",
                 "runtime_tolerance": 5.0,
                 "final_validation_passes": 1,
+                "repeat_final_validation": False,
             },
         }
     except HunterError as error:

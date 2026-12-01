@@ -66,13 +66,21 @@ def extract_stream_id(line):
 
 
 def is_hunting_result_file(path):
-    """Return True when a result file contains multiple timestamped trials."""
+    """Detect the hunter header or multiple timestamped legacy trials."""
     try:
         fh, _ = open_read_text_file(path)
     except FileNotFoundError:
         return False
     with fh:
-        return sum(1 for line in fh if line.startswith("BEGIN-TS")) > 1
+        trial_count = 0
+        for line in fh:
+            if line.startswith("HUNTING begin:"):
+                return True
+            if line.startswith("BEGIN-TS-"):
+                trial_count += 1
+                if trial_count > 1:
+                    return True
+    return False
 
 
 def extract_pass_bitrate(line):
