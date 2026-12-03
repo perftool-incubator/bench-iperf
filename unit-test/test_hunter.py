@@ -4,8 +4,11 @@
 Run with:  python3 -m unittest discover -s unit-test -p test_hunter.py -v
 """
 
+import csv
 import json
+import lzma
 import os
+import runpy
 import shutil
 import subprocess
 import sys
@@ -493,13 +496,28 @@ class HunterTest(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stdout.decode())
         self.assertEqual(self.state()["status"], "success")
 
-    def test_post_process_selects_hunter_trial(self):
+    def test_interval_rates_keep_precision_across_streams(self):
+        render_intervals = runpy.run_path(str(HUNTER))["render_intervals"]
+        rates = [0, 987.625, 1_234_567_890]
+        streams = [
+            {"start": 0, "end": 1, "socket": i, "bits_per_second": rate}
+            for i, rate in enumerate(rates, start=1)
+        ]
+        table = render_intervals({"intervals": [{"streams": streams}]})
+        rows = table.splitlines()[1:]
+        self.assertEqual(len(rows), len(rates))
+        for row, rate in zip(rows, rates):
+            value, unit = row.split()[-2:]
+            self.assertEqual(unit, "Kbits/sec")
+            self.assertEqual(float(value), rate / 1000)
+
+    def test_post_process_preserves_selected_trial_rate(self):
         toolbox = toolbox_python_path()
         if not toolbox:
             self.skipTest("toolbox/CDMMetrics not available")
-        self.scenario(threshold_bps=9e9)
-        self.run_hunter("--granularity", "20", range_="8G-10G")
-        state = self.state()
+        self.scenario(threshold_bps=1_234_567_890)
+        self.run_hunter("--granularity", "20", range_="1234567890-1.3G")
+        selected = self.state()["selected_trial_number"]
         environment = dict(os.environ)
         environment["PYTHONPATH"] = toolbox
         completed = subprocess.run(
@@ -511,12 +529,23 @@ class HunterTest(unittest.TestCase):
         )
         output = completed.stdout.decode("utf-8", "replace")
         self.assertEqual(completed.returncode, 0, output)
-        self.assertIn(
-            f"Selected hunter-validated trial {state['selected_trial_number']}", output
-        )
-        with open(os.path.join(self.workdir, "postprocess", "post-process-data.json")) as handle:
+        self.assertIn(f"Selected hunter-validated trial {selected}", output)
+        postprocess = Path(self.workdir, "postprocess")
+        with (postprocess / "post-process-data.json").open() as handle:
             data = json.load(handle)
         self.assertEqual(data["primary-period"], "measurement")
+
+        trial = json.loads(Path(self.workdir, f"iperf-trial-{selected}.json").read_text())
+        expected_gbps = trial["intervals"][0]["streams"][0]["bits_per_second"] / 1e9
+        with lzma.open(postprocess / "metric-data-0.json.xz", "rt") as handle:
+            tx_idx = next(m["idx"] for m in json.load(handle) if m["desc"]["type"] == "tx-Gbps")
+        with lzma.open(postprocess / "metric-data-0.csv.xz", "rt") as handle:
+            tx_samples = [
+                float(value) for idx, _, _, value in csv.reader(handle) if int(idx) == tx_idx
+            ]
+        self.assertTrue(tx_samples)
+        for sample in tx_samples:
+            self.assertEqual(sample, expected_gbps)
 
     def test_post_process_fails_when_hunter_aborted(self):
         toolbox = toolbox_python_path()

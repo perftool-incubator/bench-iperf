@@ -309,6 +309,8 @@ def render_intervals(data):
                 continue
             socket = stream.get("socket", 1)
             transferred = "%.2f MBytes" % ((byte_count or 0.0) / 1e6)
+            # CDM reads these rows. Keep one unit across streams and intervals.
+            bitrate = f"{bps / 1000} Kbits/sec"
             datagrams = "" if packets is None else "  %d" % int(packets)
             lines.append(
                 "[%3d] %.2f-%.2f   sec  %15s  %15s%s\n"
@@ -317,7 +319,7 @@ def render_intervals(data):
                     start,
                     stop,
                     transferred,
-                    render_human_rate(bps),
+                    bitrate,
                     datagrams,
                 )
             )
