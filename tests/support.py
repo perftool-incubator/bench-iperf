@@ -60,6 +60,10 @@ def write_harness(temporary, version_supports_gsro=True):
     )
     iperf3.chmod(0o755)
 
+    hunter = binary_directory / "iperf-hunter.py"
+    hunter.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$IPERF3_LOG"\n', encoding="utf-8")
+    hunter.chmod(0o755)
+
     ss = binary_directory / "ss"
     ss.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
     ss.chmod(0o755)

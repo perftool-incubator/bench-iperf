@@ -19,12 +19,25 @@ fanout_affinity=""
 gso=false
 gro=false
 hunt_probe_time=8
-# K=1 by default: a single full-duration confirm. K>1 (bidirectional reclaim)
-# is only useful when hunting a sharp, real loss cliff AND is unsafe for
-# multi-pair scale-out -- a variable confirm count and jitter-driven winner
-# selection desynchronize each pair's winning window, collapsing the benchmark's
-# shared measurement period to zero. Keep K=1 unless single-pair on a real cliff.
+sniff_runtime=0
+validation_runtime=""
+uniform_trial_runtime=0
+disable_upward_search=0
+repeat_final_validation=0
+rate_tolerance_failure=quit
+# Default to one full-duration confirm per validation candidate.
 hunt_confirm_attempts=1
+hunter_warmup_time=10
+hunter_max_retries=2
+hunter_trial_gap=1
+hunter_granularity=1
+hunter_rate_tolerance=5
+hunter_runtime_tolerance=5
+hunter_min_rate=""
+hunter_max_rate=""
+hunter_no_warmup=0
+hunter_netdev=""
+hunter_ethtool_stats=0
 bit_rate=None
 remotehost=""
 control_port=""
@@ -32,8 +45,6 @@ data_port=""
 cpu_pin=""
 pt_opts=""
 ipv="4"
-bstart=0
-bend=0
 bitrate_range=
 max_loss_pct=0
 omit=0
@@ -41,7 +52,7 @@ num_peers=0
 nthreads=1
 
 echo "opts before: $@"
-longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:"
+longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:,hunter-warmup-time:,hunter-max-retries:,hunter-trial-gap:,hunter-granularity:,hunter-rate-tolerance:,hunter-runtime-tolerance:,hunter-min-rate:,hunter-max-rate:,hunter-no-warmup:,hunter-netdev:,hunter-ethtool-stats:,sniff-runtime:,search-runtime:,validation-runtime:,uniform-trial-runtime:,warmup-trial:,warmup-trial-runtime:,search-granularity:,min-rate:,max-rate:,max-retries:,trial-gap:,rate-tolerance:,runtime-tolerance:,rate-tolerance-failure:,disable-upward-search:,repeat-final-validation:"
 opts=$(getopt -q -o "" --longoptions "$longopts" -n "getopt.sh" -- "$@");
 if [ $? -ne 0 ]; then
     exit_error "Unrecognized option specified"
@@ -151,8 +162,6 @@ while true; do
             shift;
             bitrate_range=$1
             echo "bitrate-range=$bitrate_range"
-            bstart=$(echo $bitrate_range | awk -F'-' '{print $1}')
-            bend=$(echo $bitrate_range | awk -F'-' '{print $2}')
             shift
             ;;
         --omit)     # skip first number of seconds
@@ -173,16 +182,114 @@ while true; do
             echo "nthreads=$nthreads"
             shift
             ;;
-        --hunt-probe-time)
+        --search-runtime|--hunt-probe-time)
             shift;
             hunt_probe_time=$1
-            echo "hunt-probe-time=$hunt_probe_time"
+            echo "search-runtime=$hunt_probe_time"
             shift
             ;;
         --hunt-confirm-attempts)
             shift;
             hunt_confirm_attempts=$1
             echo "hunt-confirm-attempts=$hunt_confirm_attempts"
+            shift
+            ;;
+        --warmup-trial-runtime|--hunter-warmup-time)
+            shift;
+            hunter_warmup_time=$1
+            echo "warmup-trial-runtime=$hunter_warmup_time"
+            shift
+            ;;
+        --max-retries|--hunter-max-retries)
+            shift;
+            hunter_max_retries=$1
+            echo "max-retries=$hunter_max_retries"
+            shift
+            ;;
+        --trial-gap|--hunter-trial-gap)
+            shift;
+            hunter_trial_gap=$1
+            echo "trial-gap=$hunter_trial_gap"
+            shift
+            ;;
+        --search-granularity|--hunter-granularity)
+            shift;
+            hunter_granularity=$1
+            echo "search-granularity=$hunter_granularity"
+            shift
+            ;;
+        --rate-tolerance|--hunter-rate-tolerance)
+            shift;
+            hunter_rate_tolerance=$1
+            echo "rate-tolerance=$hunter_rate_tolerance"
+            shift
+            ;;
+        --runtime-tolerance|--hunter-runtime-tolerance)
+            shift;
+            hunter_runtime_tolerance=$1
+            echo "runtime-tolerance=$hunter_runtime_tolerance"
+            shift
+            ;;
+        --min-rate|--hunter-min-rate)
+            shift;
+            hunter_min_rate=$1
+            echo "min-rate=$hunter_min_rate"
+            shift
+            ;;
+        --max-rate|--hunter-max-rate)
+            shift;
+            hunter_max_rate=$1
+            echo "max-rate=$hunter_max_rate"
+            shift
+            ;;
+        --sniff-runtime)
+            sniff_runtime=$2
+            shift 2
+            ;;
+        --validation-runtime)
+            validation_runtime=$2
+            shift 2
+            ;;
+        --uniform-trial-runtime)
+            uniform_trial_runtime=$2
+            shift 2
+            ;;
+        --rate-tolerance-failure)
+            rate_tolerance_failure=$2
+            shift 2
+            ;;
+        --warmup-trial|--hunter-no-warmup)
+            case "$1:$2" in
+                --warmup-trial:OFF|--warmup-trial:false|--hunter-no-warmup:true)
+                    hunter_no_warmup=1 ;;
+                --warmup-trial:ON|--warmup-trial:true|--hunter-no-warmup:false)
+                    hunter_no_warmup=0 ;;
+                *) exit_error "$1 expects ON or OFF (true or false)" ;;
+            esac
+            shift 2
+            ;;
+        --disable-upward-search|--repeat-final-validation)
+            case "$2" in
+                ON|true) enabled=1 ;;
+                OFF|false) enabled=0 ;;
+                *) exit_error "$1 expects ON or OFF (true or false)" ;;
+            esac
+            case "$1" in
+                --disable-upward-search) disable_upward_search=$enabled ;;
+                --repeat-final-validation) repeat_final_validation=$enabled ;;
+            esac
+            shift 2
+            ;;
+        --hunter-netdev)
+            shift;
+            hunter_netdev=$1
+            echo "hunter-netdev=$hunter_netdev"
+            shift
+            ;;
+        --hunter-ethtool-stats)
+            shift;
+            if [ "$1" = "true" ]; then hunter_ethtool_stats=1; fi
+            echo "hunter-ethtool-stats=$1"
             shift
             ;;
         --)
@@ -463,88 +570,39 @@ fi
 echo "going to run: ${cmd}"
 
 if [ "$bitrate_range" != "" ]; then
-    # We are in a hunting run
-    source /usr/bin/iperf-hunter
+    # Hunting run. The hunter is a validation-driven trial state machine
+    # (iperf-hunter.py, issue #74): it runs iperf3 with --json, classifies
+    # every trial, and records the selected trial in hunter.json.
     echo "Hunting for zero drop"
-    #extract the last char, the unit i.e KMG
-    unit=$(echo ${bstart: -1})
-    bstart=${bstart::-1}
-    bend=${bend::-1}
-
-    probe_cmd=$(iperf_make_probe_command "$cmd" "$hunt_probe_time")
-    if [ "$probe_cmd" == "$cmd" ]; then
-        # Warn rather than silently running probes at full duration.
-        echo "WARNING: could not shorten probe duration (no recognized time option in cmd); probes will run at full --time"
-    fi
-    export cmd probe_cmd hunt_phase conn hunt_final hunt_pinfail
-
-    echo "HUNTING begin:" > iperf-client-result.txt
-    generic-hunter --begin $bstart --end $bend  --max-loss-pct $max_loss_pct iperf-drop-hunter $unit
-
-    cp iperf-client-result.txt iperf-hunt-probes.txt
-
-    #
-    # Confirm phase: bracketed bisection at FULL duration, bounded to
-    # $hunt_confirm_attempts runs. It moves toward whichever side it needs:
-    #   - on PASS: record as the pass floor (lo). If a fail ceiling (hi) is
-    #     known, bisect up toward it; otherwise (first attempt passed) reclaim
-    #     upward by re-testing hunt_pinfail at full duration -- the rate a noisy
-    #     short-probe false-DROP would have wrongly rejected.
-    #   - on FAIL: record as the fail ceiling (hi) and bisect down toward the
-    #     known pass floor (lo), or toward bstart if none yet.
-    # Every attempt emits a full-duration BEGIN-TS/PASS-or-FAIL block; the
-    # post-processor already selects the highest-bitrate PASS, so the best
-    # confirmed rate wins with no post-processor changes.
-    #
-    hunt_phase="confirm"
-    export hunt_phase
-    lo=""                       # highest full-duration PASS rate
-    hi=""                       # lowest full-duration FAIL rate
-    confirm_rate=$hunt_final
-    confirm_attempts=0
-
-    while [ $confirm_attempts -lt $hunt_confirm_attempts ]; do
-        confirm_attempts=$((confirm_attempts+1))
-        echo "Confirm attempt $confirm_attempts/$hunt_confirm_attempts at ${confirm_rate}${unit} (lo=${lo:-none} hi=${hi:-none})"
-        if iperf-drop-hunter $unit $confirm_rate; then
-            echo "Confirm PASSED at ${confirm_rate}${unit}"
-            lo=$confirm_rate
-            if [ -n "$hi" ]; then
-                # bracket known on both sides: bisect up toward the ceiling
-                next=$(( ($lo + $hi) / 2 ))
-            elif [ "$lo" -lt "$hunt_pinfail" ]; then
-                # reclaim: jump up to the rate that capped the probe search
-                next=$hunt_pinfail
-            else
-                # already at/above the search cap and still passing: keep
-                # climbing toward the range top to recover an earlier false-DROP
-                next=$(( ($lo + $bend) / 2 ))
-            fi
-        else
-            echo "Confirm FAILED at ${confirm_rate}${unit}"
-            hi=$confirm_rate
-            if [ -n "$lo" ]; then
-                next=$(( ($lo + $hi) / 2 ))
-            else
-                next=$(( ($bstart + $hi) / 2 ))
-            fi
-        fi
-
-        # stop when the bracket has converged or the next rate repeats
-        if [ -n "$lo" ] && [ "$next" -le "$lo" ]; then
-            break
-        fi
-        if [ "$next" -eq "$confirm_rate" ]; then
-            break
-        fi
-        confirm_rate=$next
-    done
-
-    if [ -n "$lo" ]; then
-        echo "Confirm phase done; highest full-duration PASS = ${lo}${unit}"
-    else
-        echo "ERROR: All full-duration confirm attempts failed the loss threshold"
-        exit 1
+    hunter_args=(
+        --base-cmd "$cmd"
+        --bitrate-range "$bitrate_range"
+        --max-loss-pct "$max_loss_pct"
+        --sniff-runtime "$sniff_runtime"
+        --search-runtime "$hunt_probe_time"
+        --validation-runtime "${validation_runtime:-${passthru_time:-$time}}"
+        --uniform-trial-runtime "$uniform_trial_runtime"
+        --final-validation-passes "$hunt_confirm_attempts"
+        --warmup-trial-runtime "$hunter_warmup_time"
+        --max-retries "$hunter_max_retries"
+        --trial-gap "$hunter_trial_gap"
+        --search-granularity "$hunter_granularity"
+        --rate-tolerance "$hunter_rate_tolerance"
+        --runtime-tolerance "$hunter_runtime_tolerance"
+        --rate-tolerance-failure "$rate_tolerance_failure"
+    )
+    [ -n "$hunter_min_rate" ] && hunter_args+=(--min-rate "$hunter_min_rate")
+    [ -n "$hunter_max_rate" ] && hunter_args+=(--max-rate "$hunter_max_rate")
+    [ "$hunter_no_warmup" == "1" ] && hunter_args+=(--no-warmup)
+    [ "$disable_upward_search" == "1" ] && hunter_args+=(--disable-upward-search)
+    [ "$repeat_final_validation" == "1" ] && hunter_args+=(--repeat-final-validation)
+    # Optional wire-side accounting: iperf3 only sees what the kernel accepted,
+    # so point the hunter at the egress interface if one is known.
+    hunter_netdev_value="${hunter_netdev:-$ifname}"
+    [ -n "$hunter_netdev_value" ] && hunter_args+=(--netdev "$hunter_netdev_value")
+    [ "$hunter_ethtool_stats" == "1" ] && hunter_args+=(--ethtool-stats)
+    if ! iperf-hunter.py "${hunter_args[@]}"; then
+        exit_error "drop hunter did not find a validated passing rate (see hunter.json)"
     fi
     exit 0
 fi

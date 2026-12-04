@@ -66,13 +66,21 @@ def extract_stream_id(line):
 
 
 def is_hunting_result_file(path):
-    """Return True when a result file contains multiple timestamped trials."""
+    """Detect the hunter header or multiple timestamped legacy trials."""
     try:
         fh, _ = open_read_text_file(path)
     except FileNotFoundError:
         return False
     with fh:
-        return sum(1 for line in fh if line.startswith("BEGIN-TS")) > 1
+        trial_count = 0
+        for line in fh:
+            if line.startswith("HUNTING begin:"):
+                return True
+            if line.startswith("BEGIN-TS-"):
+                trial_count += 1
+                if trial_count > 1:
+                    return True
+    return False
 
 
 def extract_pass_bitrate(line):
@@ -154,6 +162,43 @@ def select_primary_trial(trials):
         f"({selected['bitrate']} bits/sec)"
     )
     return selected
+
+
+def load_hunter_state(path):
+    """Read hunter.json when the drop hunter produced one."""
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path) as handle:
+            return json.load(handle)
+    except (OSError, ValueError) as error:
+        print(f"ERROR: could not read hunter state {path}: {error}")
+        sys.exit(1)
+
+
+def select_hunter_trial(trials, state):
+    """Select exactly the trial the hunter validated (issue #74)."""
+    if state is None:
+        return select_primary_trial(trials)
+    if state.get("status") != "success":
+        reason = state.get("abort_reason") or "unknown failure"
+        print(f"ERROR: drop hunter did not validate a passing rate: {reason}")
+        print("HUNT-STATUS: aborted")
+        sys.exit(1)
+    wanted = state.get("selected_trial_number")
+    for trial in trials:
+        if trial["number"] == wanted:
+            print(
+                f"Selected hunter-validated trial {wanted} at "
+                f"{state.get('selected_rate')} bits/sec "
+                f"({state.get('selection_reason')})"
+            )
+            return trial
+    print(
+        f"ERROR: hunter.json selected trial {wanted}, but no such trial is in "
+        "the client result file"
+    )
+    sys.exit(1)
 
 
 def write_client_trial_files(trials):
@@ -570,6 +615,7 @@ def main():
     if os.path.exists("iperf-client-result.txt"):
         result_file = "iperf-client-result.txt"
         timestamp_file = result_file  # Client uses its own timestamps
+        hunter_state_path = "hunter.json"
     elif os.path.exists("iperf-server-result.txt"):
         result_file = "iperf-server-result.txt"
         is_server = True
@@ -606,6 +652,7 @@ def main():
             sys.exit(1)
 
         timestamp_file = f"../../client/{engine_index}/iperf-client-result.txt"
+        hunter_state_path = f"../../client/{engine_index}/hunter.json"
         if not os.path.exists(timestamp_file):
             print(f"ERROR: Server needs client timestamps from {timestamp_file}")
             print("Client result file not found")
@@ -625,7 +672,10 @@ def main():
     hunting_mode = args.bitrate_range != "0" or is_hunting_result_file(timestamp_file)
     omit_val = args.omit
     trials = parse_client_trials(timestamp_file)
-    selected_trial = select_primary_trial(trials) if hunting_mode else trials[0]
+    hunter_state = load_hunter_state(hunter_state_path) if hunting_mode else None
+    selected_trial = (
+        select_hunter_trial(trials, hunter_state) if hunting_mode else trials[0]
+    )
     primary_trial_number = selected_trial["number"]
 
     if is_server:

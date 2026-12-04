@@ -28,7 +28,7 @@
                 "dest": "/usr/bin/"
             },
             {
-                "src": "%bench-dir%/iperf-hunter",
+                "src": "%bench-dir%/iperf-hunter.py",
                 "dest": "/usr/bin/"
             }
         ],

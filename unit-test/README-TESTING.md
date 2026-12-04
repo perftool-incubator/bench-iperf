@@ -180,3 +180,19 @@ cd /opt/crucible/subprojects/benchmarks/iperf/unit-test
 ```
 
 This extracts fresh samples from `/home/hnhan/JPMC/jpmc-regulus/2_GROUP/NO-PAO/4IP/` runs into `unit-test/test-data/`.
+
+## Drop-hunter state machine tests
+
+`test_hunter.py` exercises `iperf-hunter.py` end to end against a deterministic
+`mock-iperf3` (no real network needed). Run it with the system Python:
+
+```bash
+python3 -m unittest discover -s unit-test -p test_hunter.py -v
+```
+
+It covers the issue #74 acceptance cases: convergence with final validation,
+transient retries, missing/invalid JSON, achieved-rate tolerance, false-positive
+pruning, final-validation step-down, catastrophic floor abort, upward search
+extension, the parameter-free minimal invocation, and post-processor selection
+from `hunter.json`. The two post-processor cases skip when `toolbox`/CDMMetrics
+is not importable.

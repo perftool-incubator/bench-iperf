@@ -245,14 +245,18 @@ END-TS-0 1779563542.253489588
 ### Trial detection and selection
 
 The client result contains one `BEGIN-TS-N`/`END-TS-N` block per sequential hunt
-trial. The post-processor splits those blocks, records their timestamps, and
-captures the `PASS:`/`FAIL:` result line. Hunting is detected from multiple trial
-markers even when the server post-processor is invoked without
-`--bitrate-range`.
+trial. The post-processor splits those blocks and records their timestamps.
+The hunter header identifies even a one-trial hunt. Multiple trial markers
+also identify legacy hunts when `--bitrate-range` is absent.
 
-The primary trial is the highest-bitrate `PASS`; a bitrate tie selects the later
-trial. If no confirm trial passes, the sample fails rather than publishing an
-over-threshold result.
+For current hunts, both sides read the client's `hunter.json`. When its status
+is `success`, `selected_trial_number` identifies the final-validation trial
+used for the primary measurement. An aborted hunt or a selected trial missing
+from the client result causes post-processing to fail.
+
+For legacy hunts without `hunter.json`, the post-processor reads the historical
+`PASS:`/`FAIL:` lines and selects the highest-bitrate `PASS`. A bitrate tie
+selects the later trial. The sample fails if no confirm trial passed.
 
 ### Client/server alignment
 
