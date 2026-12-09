@@ -50,7 +50,7 @@ cd /opt/crucible/subprojects/benchmarks/iperf/unit-test
 
 ## Test Cases
 
-The test suite includes 30 test cases with real and synthetic production-shaped data:
+The test suite includes 31 test cases with real and synthetic production-shaped data:
 
 1. **missing-timestamps** - Validates failure detection (missing BEGIN-TS/END-TS)
 2. **tcp-unidirectional-client** - TCP sender with tx-Gbps and tx-retry/sec
@@ -108,6 +108,8 @@ The test suite includes 30 test cases with real and synthetic production-shaped 
     with a nonzero window
 30. **warmup-cooldown-omitted-rows** - Rejects omitted result rows when a
     nonzero window is requested
+31. **tcp-warmup-cooldown-fallback** - Keeps the zero-sample measurement
+    fallback inside the measurement window and preserves sender direction
 
 > Hunter cases that run without `--bitrate-range` verify detection from multiple
 > sequential client trial markers, including server-side processing. Cases that
@@ -135,6 +137,8 @@ so both client and server post-processing can use the recorded trial state.
 - ✅ Optional `expected_periods` asserts the exact hunt-period names and order
 - ✅ Optional `expected_period_sample_counts` asserts the number of CSV sample
   rows in each named period
+- ✅ Optional `expected_period_sample_bounds` asserts the minimum begin and
+  maximum end timestamps in each named period
 - ✅ Optional `expected_primary_metric` asserts the selected measurement
   window's primary metric
 - ✅ Sample timestamps never extend past the actual test window (guards against timestamps advancing per output row instead of per real interval, which would stretch the series out by a factor of `nthreads`)
@@ -173,7 +177,7 @@ cd /tmp/iperf-debug/sample-1/server/1
 
 - Make fixes to `iperf-post-process.py`
 - Re-run `./run-tests.py` from unit-test directory
-- All 30 tests should pass before committing changes
+- All 31 tests should pass before committing changes
 
 ### 4. Add new test cases for bug fixes
 

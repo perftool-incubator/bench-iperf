@@ -500,6 +500,7 @@ def process_proto(
     rateunit = "none"
     bitrate_div = 1
     primary_metric = None
+    fallback_metric_type = None
     bidir_mode = False
     sample_counts = {period: 0 for period in period_ids}
     # For bidirectional output, throughput is accumulated until all rows for
@@ -687,6 +688,7 @@ def process_proto(
             debug_print(f"begin: int {ts}, end: int {ts_end}\n")
             metrics.log_sample(period_name, desc, sample_names, s)
             sample_counts[period] += 1
+            fallback_metric_type = metric_type
 
         elif not is_udp_line and re.search(r'sec\s', line):
             # TCP
@@ -823,11 +825,25 @@ def process_proto(
                 metrics.log_sample(period_name, desc, sample_names, s)
 
             sample_counts[period] += 1
+            fallback_metric_type = metric_type
 
     if sample_counts["measurement"] == 0:
-        primary_metric = "rx-Gbps"
+        if bidir_mode:
+            primary_metric = "rx-Gbps"
+        elif fallback_metric_type is not None:
+            primary_metric = fallback_metric_type
+        elif has_retr_column or (has_datagrams_column and not has_lost_total_column):
+            primary_metric = "tx-Gbps"
+        else:
+            primary_metric = "rx-Gbps"
         desc = {"source": "iperf", "class": "throughput", "type": primary_metric}
-        s = {"begin": int(times["begin"]), "end": int(times["end"]), "value": 0}
+        if duration is None:
+            fallback_begin = times["begin"]
+            fallback_end = times["end"]
+        else:
+            fallback_begin = times["begin"] + warmup * SEC_TO_MSEC
+            fallback_end = times["begin"] + (duration - cooldown) * SEC_TO_MSEC - 1
+        s = {"begin": int(fallback_begin), "end": int(fallback_end), "value": 0}
         metrics_by_period["measurement"].log_sample(
             period_ids["measurement"], desc, names, s
         )

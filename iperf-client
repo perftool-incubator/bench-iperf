@@ -315,7 +315,9 @@ while true; do
     esac
 done
 
-[[ "$time" =~ ^[1-9][0-9]*$ ]] || exit_error "invalid time value '${time}': expected a positive integer"
+[[ "$time" =~ ^[0-9]+$ ]] || exit_error "invalid time value '${time}': expected a positive integer"
+(( 10#$time > 0 )) || exit_error "invalid time value '${time}': expected a positive integer"
+time=$((10#$time))
 [[ "$omit" =~ ^[0-9]+$ ]] || exit_error "invalid omit value '${omit}': expected a non-negative integer"
 [[ "$warmup" =~ ^[0-9]+$ ]] || exit_error "invalid warmup value '${warmup}': expected a non-negative integer"
 [[ "$cooldown" =~ ^[0-9]+$ ]] || exit_error "invalid cooldown value '${cooldown}': expected a non-negative integer"
@@ -367,7 +369,9 @@ effective_time=$time
 if passthru_time=$(iperf_get_passthru_time "$pt_opts"); then
     effective_time=$passthru_time
 fi
-[[ "$effective_time" =~ ^[1-9][0-9]*$ ]] || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
+[[ "$effective_time" =~ ^[0-9]+$ ]] || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
+(( 10#$effective_time > 0 )) || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
+effective_time=$((10#$effective_time))
 
 if [ -z "$bitrate_range" ] && (( 10#$warmup + 10#$cooldown >= 10#$effective_time )); then
     exit_error "warmup ($((10#$warmup))s) plus cooldown ($((10#$cooldown))s) must be less than time (${effective_time}s)"

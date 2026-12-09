@@ -169,6 +169,20 @@ def run_test_case(test_dir):
                         )
                         return False
 
+            expected_period_sample_bounds = expected.get('expected_period_sample_bounds')
+            if expected_period_sample_bounds is not None:
+                period_files = read_postprocess_period_files(cwd / "postprocess")
+                for period, expected_bounds in expected_period_sample_bounds.items():
+                    actual_bounds = get_period_sample_bounds(
+                        cwd / "postprocess", period_files.get(period, [])
+                    )
+                    if actual_bounds != tuple(expected_bounds):
+                        print(
+                            f"  FAIL ✗ Period {period} bounds {actual_bounds} != "
+                            f"expected {tuple(expected_bounds)}"
+                        )
+                        return False
+
             expected_primary_metric = expected.get('expected_primary_metric')
             if expected_primary_metric is not None:
                 primary_metric = read_postprocess_data(cwd / "postprocess")["primary-metric"]
@@ -242,6 +256,28 @@ def count_metric_file_rows(pp_dir, metric_file):
         return 0
     with lzma.open(csv_file, "rt") as f:
         return sum(1 for line in f if line.strip())
+
+
+def get_period_sample_bounds(pp_dir, period_files):
+    """Return the minimum begin and maximum end timestamps for one period."""
+    begin = None
+    end = None
+    for metric_file in period_files:
+        csv_file = pp_dir / f"{metric_file}.csv.xz"
+        if not csv_file.exists():
+            continue
+        with lzma.open(csv_file, "rt") as f:
+            for line in f:
+                parts = line.strip().split(",")
+                if len(parts) < 3:
+                    continue
+                sample_begin = float(parts[1])
+                sample_end = float(parts[2])
+                begin = sample_begin if begin is None else min(begin, sample_begin)
+                end = sample_end if end is None else max(end, sample_end)
+    if begin is None or end is None:
+        return None
+    return int(begin), int(end)
 
 
 def get_test_window_ms(test_dir, cwd=None):

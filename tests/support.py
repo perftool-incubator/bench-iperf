@@ -17,7 +17,20 @@ import time
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def write_harness(temporary, version_supports_gsro=True, passthru_time=None):
+def extract_passthru_time_parser():
+    """Return the real passthru parser function from iperf-base."""
+    source = (REPO_ROOT / "iperf-base").read_text(encoding="utf-8")
+    start = source.index("function iperf_get_passthru_time {")
+    end = source.index("\n}\n", start) + 2
+    return source[start:end]
+
+
+def write_harness(
+    temporary,
+    version_supports_gsro=True,
+    passthru_time=None,
+    use_real_passthru_parser=False,
+):
     """Create fake binaries and a copy of iperf-client wired to them."""
     temporary = Path(temporary)
     binary_directory = temporary / "bin"
@@ -31,7 +44,9 @@ def write_harness(temporary, version_supports_gsro=True, passthru_time=None):
                 "validate_label() { :; }",
                 "validate_sw_prereqs() { :; }",
                 "iperf_parse_cpu_pin() { return 0; }",
-                (
+                extract_passthru_time_parser()
+                if use_real_passthru_parser
+                else (
                     "iperf_get_passthru_time() { return 1; }"
                     if passthru_time is None
                     else f"iperf_get_passthru_time() {{ echo {passthru_time}; }}"
@@ -92,11 +107,18 @@ def _reserve_control_port():
     raise RuntimeError("could not reserve an iperf control port")
 
 
-def run_client(temporary, arguments, version_supports_gsro=True, passthru_time=None):
+def run_client(
+    temporary,
+    arguments,
+    version_supports_gsro=True,
+    passthru_time=None,
+    use_real_passthru_parser=False,
+):
     _, binary_directory, client, log_path = write_harness(
         temporary,
         version_supports_gsro=version_supports_gsro,
         passthru_time=passthru_time,
+        use_real_passthru_parser=use_real_passthru_parser,
     )
 
     listener = _reserve_control_port()

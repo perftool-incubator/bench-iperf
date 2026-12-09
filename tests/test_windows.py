@@ -16,6 +16,15 @@ class WindowParameterTests(unittest.TestCase):
             passthru_time=passthru_time,
         )
 
+    def run_client_with_real_passthru_parser(self, *extra):
+        temporary = tempfile.TemporaryDirectory(prefix="iperf-windows-")
+        self.addCleanup(temporary.cleanup)
+        return run_client(
+            temporary.name,
+            ["--remotehost", "127.0.0.1", *extra],
+            use_real_passthru_parser=True,
+        )
+
     def test_valid_windows_are_not_forwarded_to_iperf3(self):
         result, output, log_path = self.run_client(
             "--time", "5", "--warmup", "2", "--cooldown", "1"
@@ -79,6 +88,27 @@ class WindowParameterTests(unittest.TestCase):
         self.assertIn(
             "warmup (3s) plus cooldown (3s) must be less than time (5s)", output
         )
+
+    def test_zero_padded_passthru_time_is_accepted(self):
+        result, output, log_path = self.run_client_with_real_passthru_parser(
+            "--time", "10", "--passthru", "--time,08"
+        )
+        self.assertEqual(result.returncode, 0, output)
+        arguments = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(arguments[arguments.index("--time") + 1], "08")
+
+    def test_zero_padded_passthru_time_defines_window_validation(self):
+        result, output, log_path = self.run_client_with_real_passthru_parser(
+            "--time", "10",
+            "--passthru", "--time,08",
+            "--warmup", "7",
+            "--cooldown", "1",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "warmup (7s) plus cooldown (1s) must be less than time (8s)", output
+        )
+        self.assertFalse(log_path.exists(), "iperf3 should not be invoked")
 
     def test_hunter_windows_must_fit_every_enabled_trial_runtime(self):
         cases = (

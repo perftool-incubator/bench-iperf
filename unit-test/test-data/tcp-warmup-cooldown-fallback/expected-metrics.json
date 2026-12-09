@@ -1,0 +1,18 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": ["tx-Gbps", "tx-retry/sec"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {
+    "warmup": 8,
+    "measurement": 1,
+    "cooldown": 8
+  },
+  "expected_period_sample_bounds": {
+    "warmup": [1700000000000, 1700000003999],
+    "measurement": [1700000004000, 1700000005999],
+    "cooldown": [1700000006000, 1700000009999]
+  },
+  "expected_primary_metric": "tx-Gbps",
+  "extra_args": ["--time=10", "--warmup=4", "--cooldown=4"],
+  "description": "The zero-sample measurement fallback stays inside the measurement window and preserves sender direction"
+}
