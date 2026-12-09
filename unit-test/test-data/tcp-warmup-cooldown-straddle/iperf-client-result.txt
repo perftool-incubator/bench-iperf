@@ -1,0 +1,11 @@
+BEGIN-TS-0 1700000000.000000000
+Connecting to host 127.0.0.1, port 30002
+[  5] local 127.0.0.1 port 40000 connected to 127.0.0.1 port 30002
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+[  5]   0.00-0.50   sec  1 MBytes  1000 Kbits/sec    1    1 KBytes
+[  5]   0.50-1.50   sec  1 MBytes  1100 Kbits/sec    2    1 KBytes
+[  5]   1.50-2.50   sec  1 MBytes  1200 Kbits/sec    3    1 KBytes
+[  5]   2.50-3.50   sec  1 MBytes  1300 Kbits/sec    4    1 KBytes
+[  5]   3.50-4.50   sec  1 MBytes  1400 Kbits/sec    5    1 KBytes
+[  5]   4.50-5.00   sec  1 MBytes  1500 Kbits/sec    6    1 KBytes
+END-TS-0 1700000005.000000000

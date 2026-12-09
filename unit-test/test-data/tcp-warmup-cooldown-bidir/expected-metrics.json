@@ -1,0 +1,9 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": ["tx-Gbps", "rx-Gbps", "tx-retry/sec"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {"warmup": 3, "measurement": 3, "cooldown": 3},
+  "expected_primary_metric": "rx-Gbps",
+  "extra_args": ["--time=3", "--warmup=1", "--cooldown=1"],
+  "description": "Deferred bidirectional TX/RX writes retain their interval period"
+}

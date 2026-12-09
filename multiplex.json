@@ -34,7 +34,7 @@
         },
         "nonnegative_integer": {
             "description": "a whole number greater than or equal to 0",
-            "args": [ "sniff-runtime", "uniform-trial-runtime", "max-retries", "hunter-max-retries" ],
+            "args": [ "sniff-runtime", "uniform-trial-runtime", "max-retries", "hunter-max-retries", "warmup", "cooldown" ],
             "vals": "^[0-9]+$"
         },
         "bitrate": {

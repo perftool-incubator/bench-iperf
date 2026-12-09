@@ -165,6 +165,11 @@ class FanoutServerTests(Harness):
         self.assertIn("server ignores it", output)
         self.assertNotIn("--gso", arguments)
 
+    def test_server_accepts_and_ignores_window_options(self):
+        _, arguments = self.run_ok("--warmup", "2", "--cooldown", "1")
+        self.assertNotIn("--warmup", arguments)
+        self.assertNotIn("--cooldown", arguments)
+
     def test_server_rejects_bad_gro(self):
         result, output, _ = run_server(
             self.temporary_directory(), ["--protocol", "udp", "--gro", "maybe"]
@@ -200,6 +205,8 @@ class MultiplexValidationTests(Harness):
     def test_new_parameters_are_typed(self):
         self.assertIn("udp-fanout", self.validations["positive_integer"]["args"])
         self.assertIn("rx-affinity", self.validations["positive_integer"]["args"])
+        for argument in ("warmup", "cooldown"):
+            self.assertIn(argument, self.validations["nonnegative_integer"]["args"])
         self.assertEqual(set(self.validations["offload"]["args"]), {"gso", "gro"})
         for value in ("true", "false"):
             self.assertIsNotNone(re.fullmatch(self.validations["offload"]["vals"], value))

@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "status": "success",
+  "selected_trial_number": 2,
+  "selected_rate": 1400000000,
+  "selection_reason": "test fixture",
+  "trials": [
+    {"number": 1, "requested_runtime": 3, "runtime": 3},
+    {"number": 2, "requested_runtime": 5, "runtime": 5}
+  ]
+}

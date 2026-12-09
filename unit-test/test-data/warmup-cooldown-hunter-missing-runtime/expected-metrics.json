@@ -1,0 +1,12 @@
+{
+  "protocol": "udp",
+  "expected_metrics": [],
+  "should_fail": true,
+  "extra_args": [
+    "--bitrate-range=100M-200M",
+    "--time=20",
+    "--warmup=8",
+    "--cooldown=1"
+  ],
+  "description": "Observed intervals take precedence over requested runtime when hunter runtime is missing"
+}

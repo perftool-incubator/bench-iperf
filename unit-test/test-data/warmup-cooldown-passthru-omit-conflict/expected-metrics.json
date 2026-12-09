@@ -1,0 +1,7 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": [],
+  "should_fail": true,
+  "extra_args": ["--time=5", "--passthru=--omit,2", "--warmup=1", "--cooldown=1"],
+  "description": "Passthru omit cannot be combined with preserved warmup or cooldown periods"
+}

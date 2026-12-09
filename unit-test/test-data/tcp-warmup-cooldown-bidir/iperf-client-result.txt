@@ -1,0 +1,12 @@
+BEGIN-TS-0 1700000000.000000000
+Connecting to host 127.0.0.1, port 30002
+[  5] local 127.0.0.1 port 40000 connected to 127.0.0.1 port 30002
+[  7] local 127.0.0.1 port 40001 connected to 127.0.0.1 port 30002
+[ ID][Role] Interval           Transfer     Bitrate         Retr  Cwnd
+[  5][TX-C]   0.00-1.00   sec  1 MBytes  1000 Kbits/sec    1    1 KBytes
+[  7][RX-C]   0.00-1.00   sec  1 MBytes  1010 Kbits/sec
+[  5][TX-C]   1.00-2.00   sec  1 MBytes  1100 Kbits/sec    2    1 KBytes
+[  7][RX-C]   1.00-2.00   sec  1 MBytes  1110 Kbits/sec
+[  5][TX-C]   2.00-3.00   sec  1 MBytes  1200 Kbits/sec    3    1 KBytes
+[  7][RX-C]   2.00-3.00   sec  1 MBytes  1210 Kbits/sec
+END-TS-0 1700000003.000000000

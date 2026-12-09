@@ -1,0 +1,125 @@
+"""Warm-up and cool-down parameter validation at the shell entry point."""
+
+import tempfile
+import unittest
+
+from support import run_client
+
+
+class WindowParameterTests(unittest.TestCase):
+    def run_client(self, *extra, passthru_time=None):
+        temporary = tempfile.TemporaryDirectory(prefix="iperf-windows-")
+        self.addCleanup(temporary.cleanup)
+        return run_client(
+            temporary.name,
+            ["--remotehost", "127.0.0.1", *extra],
+            passthru_time=passthru_time,
+        )
+
+    def test_valid_windows_are_not_forwarded_to_iperf3(self):
+        result, output, log_path = self.run_client(
+            "--time", "5", "--warmup", "2", "--cooldown", "1"
+        )
+        self.assertEqual(result.returncode, 0, output)
+        arguments = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("--warmup", arguments)
+        self.assertNotIn("--cooldown", arguments)
+
+    def test_window_sum_must_be_less_than_time(self):
+        result, output, _ = self.run_client(
+            "--time", "5", "--warmup", "3", "--cooldown", "3"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "warmup (3s) plus cooldown (3s) must be less than time (5s)", output
+        )
+
+    def test_window_arithmetic_uses_base_ten(self):
+        result, output, _ = self.run_client(
+            "--time", "10", "--warmup", "09", "--cooldown", "9"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "warmup (9s) plus cooldown (9s) must be less than time (10s)", output
+        )
+
+    def test_windows_cannot_be_combined_with_omit(self):
+        result, output, _ = self.run_client(
+            "--time", "5", "--warmup", "1", "--cooldown", "1", "--omit", "1"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("omit cannot be combined with warmup or cooldown", output)
+
+    def test_windows_cannot_be_combined_with_passthru_omit(self):
+        for passthru in ("--omit,2", "--omit=2", "-O2", "-O 2"):
+            with self.subTest(passthru=passthru):
+                result, output, log_path = self.run_client(
+                    "--time", "5", "--passthru", passthru,
+                    "--warmup", "1", "--cooldown", "1"
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("omit cannot be combined with warmup or cooldown", output)
+                self.assertFalse(log_path.exists(), "iperf3 should not be invoked")
+
+    def test_zero_windows_remain_compatible_with_omit(self):
+        result, output, log_path = self.run_client("--time", "5", "--omit", "2")
+        self.assertEqual(result.returncode, 0, output)
+        arguments = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertIn("--omit", arguments)
+
+    def test_passthru_time_defines_the_effective_duration(self):
+        result, output, _ = self.run_client(
+            "--time", "10",
+            "--passthru", "--time,6",
+            "--warmup", "3",
+            "--cooldown", "3",
+            passthru_time="5",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "warmup (3s) plus cooldown (3s) must be less than time (5s)", output
+        )
+
+    def test_hunter_windows_must_fit_every_enabled_trial_runtime(self):
+        cases = (
+            (
+                "search trial runtime (8s; 7.6s minimum",
+                ("--search-runtime", "8", "--validation-runtime", "30", "--warmup-trial", "OFF"),
+            ),
+            (
+                "hunter warmup trial runtime (8s; 7.6s minimum",
+                ("--search-runtime", "60", "--validation-runtime", "60", "--warmup-trial-runtime", "8"),
+            ),
+            (
+                "sniff trial runtime (8s; 7.6s minimum",
+                ("--sniff-runtime", "8", "--search-runtime", "60", "--validation-runtime", "60", "--warmup-trial", "OFF"),
+            ),
+            (
+                "final-validation trial runtime (30s; 28.5s minimum",
+                ("--search-runtime", "60", "--validation-runtime", "30", "--warmup-trial", "OFF"),
+            ),
+        )
+        for expected, options in cases:
+            with self.subTest(expected=expected):
+                result, output, log_path = self.run_client(
+                    "--time", "30",
+                    "--bitrate-range", "100M-200M",
+                    "--warmup", "28",
+                    "--cooldown", "1",
+                    *options,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(expected, output)
+                self.assertFalse(log_path.exists(), "hunter should not be invoked")
+
+    def test_hunter_windows_that_fit_tolerance_adjusted_runtime_launch(self):
+        result, output, log_path = self.run_client(
+            "--time", "30",
+            "--bitrate-range", "100M-200M",
+            "--search-runtime", "8",
+            "--validation-runtime", "30",
+            "--warmup-trial", "OFF",
+            "--warmup", "7",
+        )
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("--bitrate-range", log_path.read_text(encoding="utf-8"))

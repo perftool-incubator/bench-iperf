@@ -17,7 +17,7 @@ import time
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def write_harness(temporary, version_supports_gsro=True):
+def write_harness(temporary, version_supports_gsro=True, passthru_time=None):
     """Create fake binaries and a copy of iperf-client wired to them."""
     temporary = Path(temporary)
     binary_directory = temporary / "bin"
@@ -31,7 +31,11 @@ def write_harness(temporary, version_supports_gsro=True):
                 "validate_label() { :; }",
                 "validate_sw_prereqs() { :; }",
                 "iperf_parse_cpu_pin() { return 0; }",
-                "iperf_get_passthru_time() { return 1; }",
+                (
+                    "iperf_get_passthru_time() { return 1; }"
+                    if passthru_time is None
+                    else f"iperf_get_passthru_time() {{ echo {passthru_time}; }}"
+                ),
                 "exit_error() { echo \"TEST exit_error: $*\"; exit 1; }",
             ]
         )
@@ -88,9 +92,11 @@ def _reserve_control_port():
     raise RuntimeError("could not reserve an iperf control port")
 
 
-def run_client(temporary, arguments, version_supports_gsro=True):
+def run_client(temporary, arguments, version_supports_gsro=True, passthru_time=None):
     _, binary_directory, client, log_path = write_harness(
-        temporary, version_supports_gsro=version_supports_gsro
+        temporary,
+        version_supports_gsro=version_supports_gsro,
+        passthru_time=passthru_time,
     )
 
     listener = _reserve_control_port()

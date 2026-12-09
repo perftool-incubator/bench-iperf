@@ -2,5 +2,13 @@
   "protocol": "tcp",
   "role": "server",
   "expected_metrics": ["rx-Gbps"],
-  "description": "TCP receiver - should generate rx-Gbps only"
+  "expected_primary_metric": "rx-Gbps",
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {
+    "warmup": 2,
+    "measurement": 27,
+    "cooldown": 1
+  },
+  "extra_args": ["--warmup=2", "--cooldown=1"],
+  "description": "TCP receiver windows use the client trial duration without server-side time"
 }

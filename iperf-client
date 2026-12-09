@@ -48,11 +48,13 @@ ipv="4"
 bitrate_range=
 max_loss_pct=0
 omit=0
+warmup=0
+cooldown=0
 num_peers=0
 nthreads=1
 
 echo "opts before: $@"
-longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:,hunter-warmup-time:,hunter-max-retries:,hunter-trial-gap:,hunter-granularity:,hunter-rate-tolerance:,hunter-runtime-tolerance:,hunter-min-rate:,hunter-max-rate:,hunter-no-warmup:,hunter-netdev:,hunter-ethtool-stats:,sniff-runtime:,search-runtime:,validation-runtime:,uniform-trial-runtime:,warmup-trial:,warmup-trial-runtime:,search-granularity:,min-rate:,max-rate:,max-retries:,trial-gap:,rate-tolerance:,runtime-tolerance:,rate-tolerance-failure:,disable-upward-search:,repeat-final-validation:"
+longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,warmup:,cooldown:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:,hunter-warmup-time:,hunter-max-retries:,hunter-trial-gap:,hunter-granularity:,hunter-rate-tolerance:,hunter-runtime-tolerance:,hunter-min-rate:,hunter-max-rate:,hunter-no-warmup:,hunter-netdev:,hunter-ethtool-stats:,sniff-runtime:,search-runtime:,validation-runtime:,uniform-trial-runtime:,warmup-trial:,warmup-trial-runtime:,search-granularity:,min-rate:,max-rate:,max-retries:,trial-gap:,rate-tolerance:,runtime-tolerance:,rate-tolerance-failure:,disable-upward-search:,repeat-final-validation:"
 opts=$(getopt -q -o "" --longoptions "$longopts" -n "getopt.sh" -- "$@");
 if [ $? -ne 0 ]; then
     exit_error "Unrecognized option specified"
@@ -168,6 +170,18 @@ while true; do
             shift;
             omit=$1
             echo "omit=$omit"
+            shift
+            ;;
+        --warmup)   # preserve the first N seconds as a CDM warmup period
+            shift;
+            warmup=$1
+            echo "warmup=$warmup"
+            shift
+            ;;
+        --cooldown) # preserve the last N seconds as a CDM cooldown period
+            shift;
+            cooldown=$1
+            echo "cooldown=$cooldown"
             shift
             ;;
         --num-peers)     # number of siblings for IRQ pinning
@@ -300,6 +314,111 @@ while true; do
             exit_error "Invalid option: $1"
     esac
 done
+
+[[ "$time" =~ ^[1-9][0-9]*$ ]] || exit_error "invalid time value '${time}': expected a positive integer"
+[[ "$omit" =~ ^[0-9]+$ ]] || exit_error "invalid omit value '${omit}': expected a non-negative integer"
+[[ "$warmup" =~ ^[0-9]+$ ]] || exit_error "invalid warmup value '${warmup}': expected a non-negative integer"
+[[ "$cooldown" =~ ^[0-9]+$ ]] || exit_error "invalid cooldown value '${cooldown}': expected a non-negative integer"
+
+get_passthru_omit() {
+    local passthru="$1"
+    local value=""
+    local expect_value=0
+    local option
+
+    passthru="${passthru//,/ }"
+    for option in $passthru; do
+        if (( expect_value )); then
+            if [[ "$option" =~ ^[0-9]+$ ]]; then
+                value="$option"
+            else
+                return 2
+            fi
+            expect_value=0
+            continue
+        fi
+
+        case "$option" in
+            --omit|-O)
+                expect_value=1
+                ;;
+            -O[0-9]*)
+                value="${option#-O}"
+                if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+                    return 2
+                fi
+                ;;
+            --omit=*)
+                value="${option#--omit=}"
+                if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+                    return 2
+                fi
+                ;;
+        esac
+    done
+
+    if (( expect_value )) || [[ -z "$value" ]]; then
+        return 1
+    fi
+    echo "$value"
+}
+
+effective_time=$time
+if passthru_time=$(iperf_get_passthru_time "$pt_opts"); then
+    effective_time=$passthru_time
+fi
+[[ "$effective_time" =~ ^[1-9][0-9]*$ ]] || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
+
+if (( 10#$warmup + 10#$cooldown >= 10#$effective_time )); then
+    exit_error "warmup ($((10#$warmup))s) plus cooldown ($((10#$cooldown))s) must be less than time (${effective_time}s)"
+fi
+passthru_omit=0
+passthru_omit_status=0
+passthru_omit_value=$(get_passthru_omit "$pt_opts") || passthru_omit_status=$?
+if [ "$passthru_omit_status" -eq 2 ]; then
+    exit_error "invalid passthru omit value: expected a non-negative integer"
+elif [ "$passthru_omit_status" -eq 0 ]; then
+    passthru_omit="$passthru_omit_value"
+fi
+
+if (( 10#$omit != 0 || 10#$passthru_omit != 0 )) && { [ "$warmup" -ne 0 ] || [ "$cooldown" -ne 0 ]; }; then
+    exit_error "omit cannot be combined with warmup or cooldown: omit discards transition samples"
+fi
+
+reject_short_hunter_runtime() {
+    local label=$1
+    local runtime=$2
+    local minimum
+
+    if ! awk -v runtime="$runtime" 'BEGIN { exit !(runtime > 0) }'; then
+        return
+    fi
+    if awk -v windows="$window_sum" -v runtime="$runtime" -v tolerance="$hunter_runtime_tolerance" '
+        BEGIN {
+            minimum = runtime * (1 - tolerance / 100)
+            exit !(windows >= minimum)
+        }
+    '; then
+        minimum=$(awk -v runtime="$runtime" -v tolerance="$hunter_runtime_tolerance" '
+            BEGIN { printf "%.3g", runtime * (1 - tolerance / 100) }
+        ')
+        exit_error "warmup ($((10#$warmup))s) plus cooldown ($((10#$cooldown))s) must be less than ${label} runtime (${runtime}s; ${minimum}s minimum at ${hunter_runtime_tolerance}% runtime tolerance)"
+    fi
+}
+
+window_sum=$((10#$warmup + 10#$cooldown))
+if [ -n "$bitrate_range" ] && (( window_sum > 0 )); then
+    reject_short_hunter_runtime "sniff trial" "$sniff_runtime"
+    if awk -v runtime="$uniform_trial_runtime" 'BEGIN { exit !(runtime > 0) }'; then
+        reject_short_hunter_runtime "uniform hunter trial" "$uniform_trial_runtime"
+    else
+        reject_short_hunter_runtime "search trial" "$hunt_probe_time"
+        reject_short_hunter_runtime "final-validation trial" "${validation_runtime:-${passthru_time:-$time}}"
+    fi
+    if [ "$hunter_no_warmup" -ne 1 ]; then
+        reject_short_hunter_runtime "hunter warmup trial" "$hunter_warmup_time"
+    fi
+fi
 
 if [ "$gsro" != "true" ] && [ "$gsro" != "false" ]; then
     exit_error "invalid gsro value '${gsro}': expected true or false"

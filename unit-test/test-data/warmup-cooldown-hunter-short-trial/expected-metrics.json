@@ -1,0 +1,12 @@
+{
+  "protocol": "udp",
+  "expected_metrics": [],
+  "should_fail": true,
+  "extra_args": [
+    "--bitrate-range=100M-200M",
+    "--time=10",
+    "--warmup=8",
+    "--cooldown=1"
+  ],
+  "description": "Hunter trial duration must contain the requested warmup and cooldown windows"
+}

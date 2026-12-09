@@ -1,0 +1,8 @@
+{
+  "protocol": "tcp",
+  "role": "server",
+  "expected_metrics": [],
+  "should_fail": true,
+  "extra_args": ["--warmup=1", "--cooldown=1"],
+  "description": "Omitted result rows cannot be preserved as warmup or cooldown periods"
+}

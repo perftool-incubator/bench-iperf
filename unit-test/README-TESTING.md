@@ -50,11 +50,12 @@ cd /opt/crucible/subprojects/benchmarks/iperf/unit-test
 
 ## Test Cases
 
-The test suite includes 15 test cases with real and synthetic production-shaped data:
+The test suite includes 28 test cases with real and synthetic production-shaped data:
 
 1. **missing-timestamps** - Validates failure detection (missing BEGIN-TS/END-TS)
 2. **tcp-unidirectional-client** - TCP sender with tx-Gbps and tx-retry/sec
-3. **tcp-unidirectional-server** - TCP receiver with rx-Gbps (catches the bug we fixed!)
+3. **tcp-unidirectional-server** - TCP receiver with rx-Gbps and role-all
+   warmup/cooldown windows derived without a server-side `time` argument
 4. **tcp-bidirectional-client** - TCP bidir client with tx-Gbps and rx-Gbps
 5. **tcp-bidirectional-server** - TCP bidir server with tx-Gbps and rx-Gbps
 6. **udp-sender** - UDP sender with tx-Gbps
@@ -79,6 +80,30 @@ The test suite includes 15 test cases with real and synthetic production-shaped 
 15. **udp-hunter-server** - Hunter server result processed without
     `--bitrate-range`; verifies hunt detection from multiple client trials,
     server-test alignment, and preservation of every hunt period
+16. **tcp-warmup-cooldown-boundaries** - Exact warmup/measurement/cooldown
+    interval-boundary classification
+17. **tcp-warmup-cooldown-straddle** - Boundary-straddling intervals remain in
+    `measurement`
+18. **tcp-warmup-cooldown-only** - A zero window omits its period
+19. **tcp-warmup-cooldown-passthru** - A passthru time override defines the
+    partition duration
+20. **tcp-warmup-cooldown-parallel** - Four per-stream breakouts are preserved
+    in each period
+21. **tcp-warmup-cooldown-bidir** - Deferred bidirectional TX/RX writes retain
+    their period
+22. **udp-warmup-cooldown-hunter** - Hunter trial runtimes and prefixed
+    diagnostic period names
+23. **warmup-cooldown-hunter-short-trial** - Rejects windows that cannot fit
+    a hunter trial's recorded runtime
+24. **warmup-cooldown-hunter-missing-runtime** - Rejects windows based on
+    observed intervals when hunter runtime is missing
+25. **warmup-cooldown-invalid-sum** - Rejects `warmup + cooldown >= time`
+26. **warmup-cooldown-omit-conflict** - Rejects `omit` combined with a nonzero
+    window
+27. **warmup-cooldown-passthru-omit-conflict** - Rejects passthru omit combined
+    with a nonzero window
+28. **warmup-cooldown-omitted-rows** - Rejects omitted result rows when a
+    nonzero window is requested
 
 > Hunter cases that run without `--bitrate-range` verify detection from multiple
 > sequential client trial markers, including server-side processing. Cases that
@@ -91,6 +116,8 @@ server-mode are never ambiguous, even when a case ships both result files
 (server mode needs the client file only to read its BEGIN-TS/END-TS).
 Set `"role": "server"` in `expected-metrics.json` for server-side cases;
 it defaults to `"client"`.
+If a case supplies `hunter.json`, the runner copies it beside the client result
+so both client and server post-processing can use the recorded trial state.
 
 ## What the Tests Validate
 
@@ -101,6 +128,10 @@ it defaults to `"client"`.
 - ✅ The exact set of metric types logged matches `expected_metrics` (not just that *something* was logged)
 - ✅ Optional `expected_stream_count` asserts how many distinct `stream` breakout values were logged (guards the per-thread/`nthreads` breakout against silently collapsing back into one series)
 - ✅ Optional `expected_periods` asserts the exact hunt-period names and order
+- ✅ Optional `expected_period_sample_counts` asserts the number of CSV sample
+  rows in each named period
+- ✅ Optional `expected_primary_metric` asserts the selected measurement
+  window's primary metric
 - ✅ Sample timestamps never extend past the actual test window (guards against timestamps advancing per output row instead of per real interval, which would stretch the series out by a factor of `nthreads`)
 
 ## Debugging Post-Processor Changes
@@ -137,7 +168,7 @@ cd /tmp/iperf-debug/sample-1/server/1
 
 - Make fixes to `iperf-post-process.py`
 - Re-run `./run-tests.py` from unit-test directory
-- All 14 tests should pass before committing changes
+- All 28 tests should pass before committing changes
 
 ### 4. Add new test cases for bug fixes
 

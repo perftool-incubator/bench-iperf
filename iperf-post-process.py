@@ -250,15 +250,230 @@ def split_server_tests(path):
     return paths
 
 
-def process_proto(data_file, times, names, omit, metrics, period_name):
+def parse_passthru_time(passthru):
+    """Return the effective -t/--time value from a passthru string."""
+    if not passthru:
+        return None
+
+    value = None
+    expect_value = False
+    for token in passthru.replace(",", " ").split():
+        if expect_value:
+            if re.fullmatch(r"[0-9]+", token):
+                value = int(token)
+            else:
+                return None
+            expect_value = False
+            continue
+
+        if token in ("-t", "--time"):
+            expect_value = True
+        elif re.fullmatch(r"-t[0-9]+", token):
+            value = int(token[2:])
+        elif token.startswith("--time="):
+            candidate = token.split("=", 1)[1]
+            if not re.fullmatch(r"[0-9]+", candidate):
+                return None
+            value = int(candidate)
+
+    return value
+
+
+def parse_passthru_omit(passthru):
+    """Return the effective --omit/-O value from a passthru string."""
+    if not passthru:
+        return None
+
+    value = None
+    expect_value = False
+    for token in passthru.replace(",", " ").split():
+        if expect_value:
+            if re.fullmatch(r"[0-9]+", token):
+                value = int(token)
+            else:
+                return None
+            expect_value = False
+            continue
+
+        if token in ("--omit", "-O"):
+            expect_value = True
+        elif re.fullmatch(r"-O[0-9]+", token):
+            value = int(token[2:])
+        elif token.startswith("--omit="):
+            candidate = token.split("=", 1)[1]
+            if not re.fullmatch(r"[0-9]+", candidate):
+                return None
+            value = int(candidate)
+
+    return value
+
+
+def validate_window_parameters(args):
+    """Validate window arguments and return any explicitly requested duration."""
+    if args.time is not None and args.time <= 0:
+        print(f"ERROR: invalid time value '{args.time}': expected a positive integer")
+        sys.exit(1)
+    if args.omit < 0:
+        print(f"ERROR: invalid omit value '{args.omit}': expected a non-negative integer")
+        sys.exit(1)
+    if args.warmup < 0:
+        print(f"ERROR: invalid warmup value '{args.warmup}': expected a non-negative integer")
+        sys.exit(1)
+    if args.cooldown < 0:
+        print(f"ERROR: invalid cooldown value '{args.cooldown}': expected a non-negative integer")
+        sys.exit(1)
+
+    duration = args.time
+    passthru_time = parse_passthru_time(args.passthru)
+    if passthru_time is not None:
+        if passthru_time <= 0:
+            print(f"ERROR: invalid passthru time value '{passthru_time}': expected a positive integer")
+            sys.exit(1)
+        duration = passthru_time
+
+    if duration is not None and args.warmup + args.cooldown >= duration:
+        print(
+            f"ERROR: warmup ({args.warmup}s) plus cooldown ({args.cooldown}s) "
+            f"must be less than time ({duration}s)"
+        )
+        sys.exit(1)
+    passthru_omit = parse_passthru_omit(args.passthru)
+    if (
+        args.omit != 0 or (passthru_omit is not None and passthru_omit != 0)
+    ) and (args.warmup != 0 or args.cooldown != 0):
+        print("ERROR: omit cannot be combined with warmup or cooldown: omit discards transition samples")
+        sys.exit(1)
+
+    return duration
+
+
+def interval_period(interval_start, interval_end, duration, warmup, cooldown):
+    """Classify a whole iperf interval without splitting or resampling it."""
+    if warmup == 0 and cooldown == 0:
+        return "measurement"
+    if interval_end <= warmup:
+        return "warmup"
+    if interval_start >= duration - cooldown:
+        return "cooldown"
+    return "measurement"
+
+
+def get_output_duration(lines):
+    """Return the largest interval end in one iperf result."""
+    duration = 0.0
+    for line in lines:
+        match = re.search(r"(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\s+sec", line)
+        if match:
+            duration = max(duration, float(match.group(2)))
+    return duration
+
+
+def get_trial_duration(trial, hunter_state, default_duration):
+    """Return the effective duration of one parsed client trial."""
+    state_trial = None
+    if hunter_state:
+        state_trial = next(
+            (
+                candidate
+                for candidate in hunter_state.get("trials", [])
+                if candidate.get("number") == trial["number"]
+            ),
+            None,
+        )
+
+    recorded_duration = parse_positive_duration(
+        state_trial.get("runtime") if state_trial is not None else None
+    )
+    if recorded_duration is not None:
+        return recorded_duration
+
+    output_duration = get_output_duration(trial["lines"])
+    if output_duration > 0:
+        return output_duration
+
+    timestamp_duration = trial["end"] - trial["begin"]
+    if timestamp_duration > 0:
+        return timestamp_duration
+
+    requested_duration = parse_positive_duration(
+        state_trial.get("requested_runtime") if state_trial is not None else None
+    )
+    if requested_duration is not None:
+        return requested_duration
+
+    return default_duration
+
+
+def parse_positive_duration(value):
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        return None
+    return duration if duration > 0 else None
+
+
+def get_trial_durations(trials, hunter_state, default_duration, warmup, cooldown):
+    """Return validated effective durations keyed by trial number."""
+    if warmup == 0 and cooldown == 0:
+        return {trial["number"]: default_duration for trial in trials}
+
+    durations = {}
+    for trial in trials:
+        duration = get_trial_duration(trial, hunter_state, default_duration)
+        if duration is None or duration <= 0:
+            print(f"ERROR: could not determine duration for trial {trial['number']}")
+            sys.exit(1)
+        if warmup + cooldown >= duration:
+            print(
+                f"ERROR: warmup ({warmup}s) plus cooldown ({cooldown}s) "
+                f"must be less than trial {trial['number']} duration ({duration:g}s)"
+            )
+            sys.exit(1)
+        durations[trial["number"]] = duration
+    return durations
+
+
+def period_names_for_trial(trial_number, selected, warmup, cooldown):
+    """Return CDM period names and metric file IDs for one trial."""
+    if warmup == 0 and cooldown == 0:
+        measurement = "measurement" if selected else f"hunt-trial-{trial_number}"
+        names = {"warmup": "warmup", "measurement": measurement, "cooldown": "cooldown"}
+        file_ids = dict(names)
+        if selected:
+            file_ids["measurement"] = "0"
+        return names, file_ids
+
+    prefix = "" if selected else f"hunt-trial-{trial_number}-"
+    names = {
+        "warmup": f"{prefix}warmup",
+        "measurement": f"{prefix}measurement",
+        "cooldown": f"{prefix}cooldown",
+    }
+    file_ids = dict(names)
+    if selected:
+        file_ids["measurement"] = "0"
+    return names, file_ids
+
+
+def process_proto(
+    data_file,
+    times,
+    names,
+    metrics_by_period,
+    period_ids,
+    duration,
+    warmup,
+    cooldown,
+):
     print("process_proto: enter")
     rateunit = "none"
     bitrate_div = 1
-    sample_count = 0
     primary_metric = None
     bidir_mode = False
-    # For bidirectional: accumulate samples by timestamp
-    # Key: (begin_ts, end_ts), Value: {'tx-Gbps': value, 'rx-Gbps': value}
+    sample_counts = {period: 0 for period in period_ids}
+    # For bidirectional output, throughput is accumulated until all rows for
+    # an interval have been read.  The period is part of the key so a deferred
+    # write can never move a sample into the wrong CDM period.
     throughput_samples = {}
 
     # Track whether we've seen header (for protocol detection)
@@ -307,6 +522,9 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
             continue
 
         if "omitted" in line:
+            if warmup != 0 or cooldown != 0:
+                print("ERROR: omit cannot be combined with warmup or cooldown: omit discards transition samples")
+                sys.exit(1)
             continue
 
         # Parse data lines - use header detection to determine protocol-specific parsing
@@ -347,6 +565,11 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
             if interval_val is None or interval_val == 0:
                 continue
 
+            period = interval_period(
+                interval_start, interval_end, duration, warmup, cooldown
+            )
+            metrics = metrics_by_period[period]
+            period_name = period_ids[period]
             debug_print(f"interval={interval_val}\n")
 
             # Find bitrate value (number before column containing 'bits/sec')
@@ -405,27 +628,34 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
                         s = {"begin": int(ts), "end": int(ts_end), "value": total}
                         metrics.log_sample(period_name, desc, sample_names, s)
 
-                        if primary_metric is None:
-                            primary_metric = "rx-Gbps"
-
-                        desc = {"source": "iperf", "class": "throughput", "type": primary_metric}
+                        metric_type = "rx-Gbps"
+                        if period == "measurement" and primary_metric is None:
+                            primary_metric = metric_type
+                        desc = {"source": "iperf", "class": "throughput", "type": metric_type}
                     except (ValueError, IndexError) as e:
                         print(f"UDP: Error parsing Lost/Total: {e}")
                         # Fall through to log just throughput
-                        if primary_metric is None:
-                            primary_metric = "tx-Gbps"
-                        desc = {"source": "iperf", "class": "throughput", "type": primary_metric}
+                        metric_type = "tx-Gbps"
+                        if period == "measurement" and primary_metric is None:
+                            primary_metric = metric_type
+                        desc = {"source": "iperf", "class": "throughput", "type": metric_type}
                 else:
                     print(f"UDP: len(parts)={len(parts)}, not 2 - sender side")
-                    desc = {"source": "iperf", "class": "throughput", "type": "tx-Gbps"}
+                    metric_type = "tx-Gbps"
+                    if period == "measurement" and primary_metric is None:
+                        primary_metric = metric_type
+                    desc = {"source": "iperf", "class": "throughput", "type": metric_type}
             else:
                 print(f"UDP: No Lost/Total found - sender side")
-                desc = {"source": "iperf", "class": "throughput", "type": "tx-Gbps"}
+                metric_type = "tx-Gbps"
+                if period == "measurement" and primary_metric is None:
+                    primary_metric = metric_type
+                desc = {"source": "iperf", "class": "throughput", "type": metric_type}
 
             s = {"begin": int(ts), "end": int(ts_end), "value": bitrate / bitrate_div}
             debug_print(f"begin: int {ts}, end: int {ts_end}\n")
             metrics.log_sample(period_name, desc, sample_names, s)
-            sample_count += 1
+            sample_counts[period] += 1
 
         elif not is_udp_line and re.search(r'sec\s', line):
             # TCP
@@ -470,6 +700,11 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
             if interval_val is None or interval_val == 0:
                 continue
 
+            period = interval_period(
+                interval_start, interval_end, duration, warmup, cooldown
+            )
+            metrics = metrics_by_period[period]
+            period_name = period_ids[period]
             debug_print(f"interval={interval_val}\n")
 
             # Find bitrate (number before column containing 'bits/sec')
@@ -525,7 +760,7 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
                 # In bidir mode, TX-* roles map to tx-Gbps, RX-* to rx-Gbps
                 metric_type = 'tx-Gbps' if role.startswith('TX') else 'rx-Gbps'
                 # Set primary_metric on first RX sample
-                if primary_metric is None and metric_type == 'rx-Gbps':
+                if period == "measurement" and primary_metric is None and metric_type == 'rx-Gbps':
                     primary_metric = 'rx-Gbps'
                     debug_print(f"primary_metric {primary_metric}\n")
             else:
@@ -533,17 +768,17 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
                 if is_tx:
                     metric_type = "tx-Gbps"
                 else:
-                    if primary_metric is None:
-                        primary_metric = "rx-Gbps"
+                    metric_type = "rx-Gbps"
+                    if period == "measurement" and primary_metric is None:
+                        primary_metric = metric_type
                         debug_print(f"primary_metric {primary_metric}\n")
-                    metric_type = primary_metric
 
             throughput_value = bitrate / bitrate_div
 
             if bidir_mode:
                 # Accumulate for later aggregation, keyed per-stream so
                 # nthreads > 1 doesn't collapse separate streams together
-                key = (int(ts), int(ts_end), stream_id)
+                key = (period, int(ts), int(ts_end), stream_id)
                 if key not in throughput_samples:
                     throughput_samples[key] = {}
                 if metric_type not in throughput_samples[key]:
@@ -556,22 +791,27 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
                 s = {"begin": int(ts), "end": int(ts_end), "value": throughput_value}
                 metrics.log_sample(period_name, desc, sample_names, s)
 
-            sample_count += 1
+            sample_counts[period] += 1
 
-    if sample_count == 0:
+    if sample_counts["measurement"] == 0:
         primary_metric = "rx-Gbps"
         desc = {"source": "iperf", "class": "throughput", "type": primary_metric}
         s = {"begin": int(times["begin"]), "end": int(times["end"]), "value": 0}
-        metrics.log_sample(period_name, desc, names, s)
+        metrics_by_period["measurement"].log_sample(
+            period_ids["measurement"], desc, names, s
+        )
+        sample_counts["measurement"] += 1
 
     fh.close()
 
     # Log accumulated bidirectional samples
     if bidir_mode and throughput_samples:
         print(f"Logging {len(throughput_samples)} accumulated bidirectional samples")
-        for (begin_ts, end_ts, stream_id), metrics_dict in sorted(
-            throughput_samples.items(), key=lambda item: item[0][:2]
+        for (period, begin_ts, end_ts, stream_id), metrics_dict in sorted(
+            throughput_samples.items(), key=lambda item: item[0][1:3]
         ):
+            metrics = metrics_by_period[period]
+            period_name = period_ids[period]
             sample_names = {**names, "stream": stream_id} if stream_id else names
             for metric_type, value in metrics_dict.items():
                 desc = {"source": "iperf", "class": "throughput", "type": metric_type}
@@ -579,13 +819,21 @@ def process_proto(data_file, times, names, omit, metrics, period_name):
                 metrics.log_sample(period_name, desc, sample_names, s)
                 debug_print(f"Logged {metric_type}: {value} Gbps for period {begin_ts}-{end_ts}\n")
 
-    metric_data_name = metrics.finish_samples(dont_delete=True)
+    metric_files = {}
+    for period in ("warmup", "measurement", "cooldown"):
+        if period not in period_ids:
+            continue
+        if period != "measurement" and sample_counts[period] == 0:
+            continue
+        metric_data_name = metrics_by_period[period].finish_samples(dont_delete=True)
+        if metric_data_name is not None:
+            metric_files[period] = metric_data_name
 
     # Ensure primary_metric is set (default to rx-Gbps if not set)
     if primary_metric is None:
         primary_metric = "rx-Gbps"
 
-    return primary_metric, metric_data_name
+    return primary_metric, metric_files
 
 
 def main():
@@ -601,6 +849,8 @@ def main():
     parser.add_argument("--cpu-pin", default=None)
     parser.add_argument("--bitrate-range", default="0")
     parser.add_argument("--omit", type=int, default=0)
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--cooldown", type=int, default=0)
     parser.add_argument("--ipv", type=int, default=None)
     args, _ = parser.parse_known_args()
 
@@ -609,6 +859,8 @@ def main():
     print(f"Arguments: {' '.join(sys.argv)}")
     print("=" * 60)
     print()
+
+    effective_duration = validate_window_parameters(args)
 
     # Detect if running on server vs client
     is_server = False
@@ -670,13 +922,19 @@ def main():
         sys.exit(1)
 
     hunting_mode = args.bitrate_range != "0" or is_hunting_result_file(timestamp_file)
-    omit_val = args.omit
     trials = parse_client_trials(timestamp_file)
     hunter_state = load_hunter_state(hunter_state_path) if hunting_mode else None
     selected_trial = (
         select_hunter_trial(trials, hunter_state) if hunting_mode else trials[0]
     )
     primary_trial_number = selected_trial["number"]
+    trial_durations = get_trial_durations(
+        trials,
+        hunter_state,
+        effective_duration,
+        args.warmup,
+        args.cooldown,
+    )
 
     if is_server:
         trial_files = (
@@ -699,21 +957,38 @@ def main():
             print(f"ERROR: No server test #{number} for client trial #{number}")
             sys.exit(1)
 
-        period_name = (
-            "measurement" if trial is selected_trial else f"hunt-trial-{number}"
+        trial_duration = trial_durations[number]
+        period_names, period_ids = period_names_for_trial(
+            number, trial is selected_trial, args.warmup, args.cooldown
         )
-        file_id = "0" if period_name == "measurement" else period_name
-        metrics = CDMMetrics()
+        metrics_by_period = {
+            period: CDMMetrics()
+            for period in ("warmup", "measurement", "cooldown")
+        }
         times = {
             "begin": trial["begin"] * SEC_TO_MSEC,
             "end": trial["end"] * SEC_TO_MSEC,
         }
-        trial_primary_metric, metric_data_name = process_proto(
-            trial_files[number], times, names, omit_val, metrics, file_id
+        trial_primary_metric, metric_files = process_proto(
+            trial_files[number],
+            times,
+            names,
+            metrics_by_period,
+            period_ids,
+            trial_duration,
+            args.warmup,
+            args.cooldown,
         )
         if trial is selected_trial:
             primary_metric = trial_primary_metric
-        periods.append({"name": period_name, "metric-files": [metric_data_name]})
+        for period in ("warmup", "measurement", "cooldown"):
+            if period in metric_files:
+                periods.append(
+                    {
+                        "name": period_names[period],
+                        "metric-files": [metric_files[period]],
+                    }
+                )
 
     sample_data = {
         "rickshaw-bench-metric": {"schema": {"version": "2021.04.12"}},

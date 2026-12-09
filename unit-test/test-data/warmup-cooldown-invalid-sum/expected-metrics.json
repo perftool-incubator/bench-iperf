@@ -1,0 +1,7 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": [],
+  "should_fail": true,
+  "extra_args": ["--time=5", "--warmup=3", "--cooldown=3"],
+  "description": "Warmup plus cooldown must be less than the effective run time"
+}
