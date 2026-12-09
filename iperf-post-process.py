@@ -837,7 +837,7 @@ def process_proto(
         else:
             primary_metric = "rx-Gbps"
         desc = {"source": "iperf", "class": "throughput", "type": primary_metric}
-        if duration is None:
+        if warmup == 0 and cooldown == 0:
             fallback_begin = times["begin"]
             fallback_end = times["end"]
         else:

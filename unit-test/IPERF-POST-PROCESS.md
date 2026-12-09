@@ -651,17 +651,23 @@ if line == "Server output:":
 
 **Why**: Prevent double-counting metrics. Server data processed separately from server-result.txt.
 
-### Issue 5: Omitted Samples Inclusion
+### Issue 5: Omitted Samples Handling
 
 **Symptom**: More samples than expected, metrics include warm-up period
 
 **Detection** (lines 247-248):
 ```python
 if "omitted" in line:
+    if warmup != 0 or cooldown != 0:
+        print("ERROR: omit cannot be combined with warmup or cooldown: omit discards transition samples")
+        sys.exit(1)
     continue
 ```
 
-**Why**: iperf uses `--omit N` to exclude first N seconds from statistics. Lines marked `(omitted)` should not generate metrics.
+**Why**: iperf uses `--omit N` to exclude first N seconds from statistics. Lines
+marked `(omitted)` are skipped for zero-window compatibility. When preserved
+warmup or cooldown windows are enabled, omitted rows are rejected instead
+because iperf has already discarded the transition samples those periods need.
 
 ## Testing Guidelines
 

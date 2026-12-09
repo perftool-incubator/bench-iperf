@@ -50,7 +50,7 @@ cd /opt/crucible/subprojects/benchmarks/iperf/unit-test
 
 ## Test Cases
 
-The test suite includes 31 test cases with real and synthetic production-shaped data:
+The test suite includes 32 test cases with real and synthetic production-shaped data:
 
 1. **missing-timestamps** - Validates failure detection (missing BEGIN-TS/END-TS)
 2. **tcp-unidirectional-client** - TCP sender with tx-Gbps and tx-retry/sec
@@ -110,6 +110,8 @@ The test suite includes 31 test cases with real and synthetic production-shaped 
     nonzero window is requested
 31. **tcp-warmup-cooldown-fallback** - Keeps the zero-sample measurement
     fallback inside the measurement window and preserves sender direction
+32. **tcp-measurement-fallback-zero-window** - Uses actual trial bounds for a
+    zero-window fallback sample instead of nominal duration
 
 > Hunter cases that run without `--bitrate-range` verify detection from multiple
 > sequential client trial markers, including server-side processing. Cases that
@@ -177,7 +179,7 @@ cd /tmp/iperf-debug/sample-1/server/1
 
 - Make fixes to `iperf-post-process.py`
 - Re-run `./run-tests.py` from unit-test directory
-- All 31 tests should pass before committing changes
+- All 32 tests should pass before committing changes
 
 ### 4. Add new test cases for bug fixes
 

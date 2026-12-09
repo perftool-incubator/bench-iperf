@@ -365,6 +365,29 @@ get_passthru_omit() {
     echo "$value"
 }
 
+get_ambiguous_passthru_option() {
+    local passthru="$1"
+    local option
+
+    passthru="${passthru//,/ }"
+    for option in $passthru; do
+        if [[ "$option" =~ ^-[^-].+ ]] && { [[ "$option" == *t* ]] || [[ "$option" == *O* ]]; }; then
+            if [[ "$option" =~ ^-t[0-9]+$ ]] || [[ "$option" =~ ^-O[0-9]+$ ]]; then
+                continue
+            fi
+            echo "$option"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ "$warmup" -ne 0 ] || [ "$cooldown" -ne 0 ]; then
+    if ambiguous_passthru_option=$(get_ambiguous_passthru_option "$pt_opts"); then
+        exit_error "ambiguous passthru option '${ambiguous_passthru_option}': short-option clusters that may set time or omit are unsupported with warmup or cooldown"
+    fi
+fi
+
 effective_time=$time
 if passthru_time=$(iperf_get_passthru_time "$pt_opts"); then
     effective_time=$passthru_time

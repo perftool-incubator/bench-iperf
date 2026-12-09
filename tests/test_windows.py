@@ -70,6 +70,35 @@ class WindowParameterTests(unittest.TestCase):
                 self.assertIn("omit cannot be combined with warmup or cooldown", output)
                 self.assertFalse(log_path.exists(), "iperf3 should not be invoked")
 
+    def test_ambiguous_passthru_short_option_clusters_are_rejected_with_windows(self):
+        for passthru in ("-NO2", "--time=20,-Nt,5"):
+            with self.subTest(passthru=passthru):
+                result, output, log_path = self.run_client_with_real_passthru_parser(
+                    "--time", "10",
+                    "--passthru", passthru,
+                    "--warmup", "1",
+                    "--cooldown", "1",
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "short-option clusters that may set time or omit are unsupported",
+                    output,
+                )
+                self.assertFalse(log_path.exists(), "iperf3 should not be invoked")
+
+    def test_inline_short_time_passthru_is_not_rejected_as_ambiguous(self):
+        result, output, log_path = self.run_client_with_real_passthru_parser(
+            "--time", "10",
+            "--passthru", "-t5",
+            "--warmup", "4",
+            "--cooldown", "2",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "warmup (4s) plus cooldown (2s) must be less than time (5s)", output
+        )
+        self.assertFalse(log_path.exists(), "iperf3 should not be invoked")
+
     def test_zero_windows_remain_compatible_with_omit(self):
         result, output, log_path = self.run_client("--time", "5", "--omit", "2")
         self.assertEqual(result.returncode, 0, output)
