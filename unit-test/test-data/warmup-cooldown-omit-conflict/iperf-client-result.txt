@@ -1,0 +1,4 @@
+BEGIN-TS-1 1700000000.000000000
+[ ID] Interval           Transfer     Bitrate
+[  5]   0.00-1.00   sec  1 MBytes  1000 Kbits/sec
+END-TS-1 1700000001.000000000

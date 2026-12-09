@@ -1,6 +1,7 @@
 {
   "protocol": "tcp",
   "should_fail": true,
+  "expected_error": "ERROR: No BEGIN-TS trial found in iperf-client-result.txt",
   "expected_metrics": [],
   "description": "Missing BEGIN-TS/END-TS timestamps - should cause subprocess.run to fail with empty stdout"
 }

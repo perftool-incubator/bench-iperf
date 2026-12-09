@@ -1,0 +1,17 @@
+{
+  "protocol": "udp",
+  "expected_metrics": ["tx-Gbps"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {
+    "warmup": 9,
+    "measurement": 20,
+    "cooldown": 1
+  },
+  "extra_args": [
+    "--bitrate-range=100M-200M",
+    "--time=10",
+    "--warmup=9",
+    "--cooldown=1"
+  ],
+  "description": "Hunter window validation uses the selected trial runtime instead of nominal time"
+}

@@ -2,6 +2,7 @@
   "protocol": "udp",
   "expected_metrics": [],
   "should_fail": true,
+  "expected_error": "must be less than trial 1 duration (5s)",
   "extra_args": [
     "--bitrate-range=100M-200M",
     "--time=20",

@@ -331,12 +331,6 @@ def validate_window_parameters(args):
             sys.exit(1)
         duration = passthru_time
 
-    if duration is not None and args.warmup + args.cooldown >= duration:
-        print(
-            f"ERROR: warmup ({args.warmup}s) plus cooldown ({args.cooldown}s) "
-            f"must be less than time ({duration}s)"
-        )
-        sys.exit(1)
     passthru_omit = parse_passthru_omit(args.passthru)
     if (
         args.omit != 0 or (passthru_omit is not None and passthru_omit != 0)
@@ -345,6 +339,17 @@ def validate_window_parameters(args):
         sys.exit(1)
 
     return duration
+
+
+def validate_nominal_window_duration(duration, warmup, cooldown, hunting_mode):
+    """Validate the nominal duration only where it defines the whole run."""
+    if hunting_mode or duration is None or warmup + cooldown < duration:
+        return
+    print(
+        f"ERROR: warmup ({warmup}s) plus cooldown ({cooldown}s) "
+        f"must be less than time ({duration}s)"
+    )
+    sys.exit(1)
 
 
 def interval_period(interval_start, interval_end, duration, warmup, cooldown):
@@ -368,18 +373,23 @@ def get_output_duration(lines):
     return duration
 
 
+def get_hunter_trial_state(trial, hunter_state):
+    """Return the hunter state record matching a parsed trial."""
+    if not hunter_state:
+        return None
+    return next(
+        (
+            candidate
+            for candidate in hunter_state.get("trials", [])
+            if candidate.get("number") == trial["number"]
+        ),
+        None,
+    )
+
+
 def get_trial_duration(trial, hunter_state, default_duration):
     """Return the effective duration of one parsed client trial."""
-    state_trial = None
-    if hunter_state:
-        state_trial = next(
-            (
-                candidate
-                for candidate in hunter_state.get("trials", [])
-                if candidate.get("number") == trial["number"]
-            ),
-            None,
-        )
+    state_trial = get_hunter_trial_state(trial, hunter_state)
 
     recorded_duration = parse_positive_duration(
         state_trial.get("runtime") if state_trial is not None else None
@@ -431,6 +441,27 @@ def get_trial_durations(trials, hunter_state, default_duration, warmup, cooldown
             sys.exit(1)
         durations[trial["number"]] = duration
     return durations
+
+
+def exclude_hunter_retries(trials, hunter_state, selected_trial):
+    """Remove retry trials while ensuring the selected trial remains usable."""
+    if hunter_state is None:
+        return trials
+
+    selected_state = get_hunter_trial_state(selected_trial, hunter_state)
+    if selected_state is not None and selected_state.get("classification") == "retry":
+        print(
+            f"ERROR: hunter-selected trial {selected_trial['number']} is "
+            "classified as retry"
+        )
+        sys.exit(1)
+
+    processable_trials = []
+    for trial in trials:
+        state_trial = get_hunter_trial_state(trial, hunter_state)
+        if state_trial is None or state_trial.get("classification") != "retry":
+            processable_trials.append(trial)
+    return processable_trials
 
 
 def period_names_for_trial(trial_number, selected, warmup, cooldown):
@@ -922,11 +953,15 @@ def main():
         sys.exit(1)
 
     hunting_mode = args.bitrate_range != "0" or is_hunting_result_file(timestamp_file)
+    validate_nominal_window_duration(
+        effective_duration, args.warmup, args.cooldown, hunting_mode
+    )
     trials = parse_client_trials(timestamp_file)
     hunter_state = load_hunter_state(hunter_state_path) if hunting_mode else None
     selected_trial = (
         select_hunter_trial(trials, hunter_state) if hunting_mode else trials[0]
     )
+    trials = exclude_hunter_retries(trials, hunter_state, selected_trial)
     primary_trial_number = selected_trial["number"]
     trial_durations = get_trial_durations(
         trials,

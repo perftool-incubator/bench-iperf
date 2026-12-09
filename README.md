@@ -208,7 +208,7 @@ hunt.
 | `warmup-trial-runtime` | 10 | warmup duration in seconds |
 | `sniff-runtime` | 0 | optional short trial before each search trial, in seconds |
 | `search-runtime` | 8 | search trial duration in seconds |
-| `validation-runtime` | `time` | final validation duration in seconds |
+| `validation-runtime` | `max(search-runtime, 30)` | final validation duration in seconds |
 | `uniform-trial-runtime` | 0 | use one duration for search and validation when nonzero |
 | `search-granularity` | 1 | percent used to test convergence and step down after a failure |
 | `min-rate` | range low | nonzero floor that must pass preflight, in bits/sec with optional K/M/G/T suffix. Zero uses the range low |
@@ -443,14 +443,18 @@ timestamp span, then from its positive requested hunter runtime. The explicit
 `time` or `passthru` duration is the final fallback. The selected trial emits `warmup`,
 `measurement`, and `cooldown`; diagnostic trials emit `hunt-trial-N-warmup`,
 `hunt-trial-N-measurement`, and `hunt-trial-N-cooldown`. A period is omitted
-when its window is zero or contains no interval.
+when it is a warmup or cooldown window that is zero or contains no interval.
+The measurement period retains the existing zero-sample fallback.
+
+Hunter trials classified as `retry` are excluded from window validation and CDM
+period output. Passing and failing diagnostic trials remain included.
 
 `warmup` and `cooldown` are mutually exclusive with a nonzero explicit or
 passthru `omit`. Iperf's `--omit` marks its first intervals as omitted and the
 post-processor discards those rows, so it cannot preserve the same samples as a
 CDM warm-up period.
 The client and post-processor both enforce `warmup + cooldown` against the
-effective duration, including each hunter trial's recorded runtime.
+effective duration, including each non-retry hunter trial's recorded runtime.
 In hunter mode, the client also checks the sum against every enabled trial
 runtime before starting the hunt, using the runtime-tolerance-adjusted minimum.
 

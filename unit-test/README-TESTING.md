@@ -50,7 +50,7 @@ cd /opt/crucible/subprojects/benchmarks/iperf/unit-test
 
 ## Test Cases
 
-The test suite includes 28 test cases with real and synthetic production-shaped data:
+The test suite includes 30 test cases with real and synthetic production-shaped data:
 
 1. **missing-timestamps** - Validates failure detection (missing BEGIN-TS/END-TS)
 2. **tcp-unidirectional-client** - TCP sender with tx-Gbps and tx-retry/sec
@@ -97,12 +97,16 @@ The test suite includes 28 test cases with real and synthetic production-shaped 
     a hunter trial's recorded runtime
 24. **warmup-cooldown-hunter-missing-runtime** - Rejects windows based on
     observed intervals when hunter runtime is missing
-25. **warmup-cooldown-invalid-sum** - Rejects `warmup + cooldown >= time`
-26. **warmup-cooldown-omit-conflict** - Rejects `omit` combined with a nonzero
+25. **warmup-cooldown-hunter-effective-runtime** - Uses a selected hunter
+    trial's recorded runtime instead of nominal `time`
+26. **warmup-cooldown-hunter-retry-excluded** - Excludes retry-classified
+    hunter trials from window validation and CDM output
+27. **warmup-cooldown-invalid-sum** - Rejects `warmup + cooldown >= time`
+28. **warmup-cooldown-omit-conflict** - Rejects `omit` combined with a nonzero
     window
-27. **warmup-cooldown-passthru-omit-conflict** - Rejects passthru omit combined
+29. **warmup-cooldown-passthru-omit-conflict** - Rejects passthru omit combined
     with a nonzero window
-28. **warmup-cooldown-omitted-rows** - Rejects omitted result rows when a
+30. **warmup-cooldown-omitted-rows** - Rejects omitted result rows when a
     nonzero window is requested
 
 > Hunter cases that run without `--bitrate-range` verify detection from multiple
@@ -123,7 +127,8 @@ so both client and server post-processing can use the recorded trial state.
 
 - ✅ Script runs without Python errors
 - ✅ Success marker "POST-PROCESS-STATUS: success" appears in output
-- ✅ Failure detection works (missing-timestamps test)
+- ✅ Expected failures stop without the success marker and include the
+  configured `expected_error` substring
 - ✅ All protocol/direction/mode combinations covered
 - ✅ The exact set of metric types logged matches `expected_metrics` (not just that *something* was logged)
 - ✅ Optional `expected_stream_count` asserts how many distinct `stream` breakout values were logged (guards the per-thread/`nthreads` breakout against silently collapsing back into one series)
@@ -168,7 +173,7 @@ cd /tmp/iperf-debug/sample-1/server/1
 
 - Make fixes to `iperf-post-process.py`
 - Re-run `./run-tests.py` from unit-test directory
-- All 28 tests should pass before committing changes
+- All 30 tests should pass before committing changes
 
 ### 4. Add new test cases for bug fixes
 
@@ -197,7 +202,7 @@ EOF
 
 **Benefits:**
 - ✅ Fast feedback loop (no need for full crucible runs)
-- ✅ Tests 14 different scenarios automatically
+- ✅ Tests all documented post-processor scenarios automatically
 - ✅ Catches regressions before they reach production
 - ✅ Consistent local test environment
 

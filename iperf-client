@@ -369,7 +369,7 @@ if passthru_time=$(iperf_get_passthru_time "$pt_opts"); then
 fi
 [[ "$effective_time" =~ ^[1-9][0-9]*$ ]] || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
 
-if (( 10#$warmup + 10#$cooldown >= 10#$effective_time )); then
+if [ -z "$bitrate_range" ] && (( 10#$warmup + 10#$cooldown >= 10#$effective_time )); then
     exit_error "warmup ($((10#$warmup))s) plus cooldown ($((10#$cooldown))s) must be less than time (${effective_time}s)"
 fi
 passthru_omit=0
@@ -407,13 +407,24 @@ reject_short_hunter_runtime() {
 }
 
 window_sum=$((10#$warmup + 10#$cooldown))
+hunter_final_runtime=$(awk -v uniform="$uniform_trial_runtime" -v validation="$validation_runtime" -v search="$hunt_probe_time" '
+    BEGIN {
+        if (uniform > 0) {
+            print uniform
+        } else if (validation != "") {
+            print validation
+        } else {
+            print (search > 30 ? search : 30)
+        }
+    }
+')
 if [ -n "$bitrate_range" ] && (( window_sum > 0 )); then
     reject_short_hunter_runtime "sniff trial" "$sniff_runtime"
     if awk -v runtime="$uniform_trial_runtime" 'BEGIN { exit !(runtime > 0) }'; then
         reject_short_hunter_runtime "uniform hunter trial" "$uniform_trial_runtime"
     else
         reject_short_hunter_runtime "search trial" "$hunt_probe_time"
-        reject_short_hunter_runtime "final-validation trial" "${validation_runtime:-${passthru_time:-$time}}"
+        reject_short_hunter_runtime "final-validation trial" "$hunter_final_runtime"
     fi
     if [ "$hunter_no_warmup" -ne 1 ]; then
         reject_short_hunter_runtime "hunter warmup trial" "$hunter_warmup_time"
@@ -699,7 +710,6 @@ if [ "$bitrate_range" != "" ]; then
         --max-loss-pct "$max_loss_pct"
         --sniff-runtime "$sniff_runtime"
         --search-runtime "$hunt_probe_time"
-        --validation-runtime "${validation_runtime:-${passthru_time:-$time}}"
         --uniform-trial-runtime "$uniform_trial_runtime"
         --final-validation-passes "$hunt_confirm_attempts"
         --warmup-trial-runtime "$hunter_warmup_time"
@@ -710,6 +720,9 @@ if [ "$bitrate_range" != "" ]; then
         --runtime-tolerance "$hunter_runtime_tolerance"
         --rate-tolerance-failure "$rate_tolerance_failure"
     )
+    if [ -n "$validation_runtime" ]; then
+        hunter_args+=(--validation-runtime "$validation_runtime")
+    fi
     [ -n "$hunter_min_rate" ] && hunter_args+=(--min-rate "$hunter_min_rate")
     [ -n "$hunter_max_rate" ] && hunter_args+=(--max-rate "$hunter_max_rate")
     [ "$hunter_no_warmup" == "1" ] && hunter_args+=(--no-warmup)

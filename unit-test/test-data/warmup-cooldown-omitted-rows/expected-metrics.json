@@ -3,6 +3,7 @@
   "role": "server",
   "expected_metrics": [],
   "should_fail": true,
+  "expected_error": "omit cannot be combined with warmup or cooldown: omit discards transition samples",
   "extra_args": ["--warmup=1", "--cooldown=1"],
   "description": "Omitted result rows cannot be preserved as warmup or cooldown periods"
 }

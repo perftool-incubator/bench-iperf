@@ -102,6 +102,11 @@ def run_test_case(test_dir):
         processing_succeeded = success_marker in result.stdout
 
         if should_fail:
+            expected_error = expected.get('expected_error')
+            if not expected_error:
+                print(f"  FAIL ✗ Expected failure but no expected_error is defined")
+                return False
+
             if processing_succeeded:
                 # Should have failed but succeeded
                 print(f"  FAIL ✗ Expected failure but post-processor succeeded")
@@ -109,12 +114,16 @@ def run_test_case(test_dir):
                     print(f"  STDOUT:\n{result.stdout}")
                 return False
             else:
-                # Correctly failed (no success marker)
-                print(f"  PASS ✓ (correctly failed - no success marker in output)")
-                if result.stdout:
-                    print(f"  STDOUT:\n{result.stdout}")
-                if result.stderr:
-                    print(f"  STDERR:\n{result.stderr}")
+                combined_output = result.stdout + result.stderr
+                if expected_error not in combined_output:
+                    print(f"  FAIL ✗ Expected error not found: {expected_error}")
+                    if result.stdout:
+                        print(f"  STDOUT:\n{result.stdout}")
+                    if result.stderr:
+                        print(f"  STDERR:\n{result.stderr}")
+                    return False
+
+                print(f"  PASS ✓ (correctly failed: {expected_error})")
                 return True
         else:
             if not processing_succeeded:

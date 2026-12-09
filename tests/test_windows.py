@@ -123,3 +123,32 @@ class WindowParameterTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("--bitrate-range", log_path.read_text(encoding="utf-8"))
+
+    def test_hunter_default_validation_runtime_is_not_nominal_time(self):
+        result, output, log_path = self.run_client(
+            "--time", "10",
+            "--bitrate-range", "100M-200M",
+            "--search-runtime", "20",
+            "--warmup-trial", "OFF",
+            "--warmup", "9",
+            "--cooldown", "1",
+        )
+        self.assertEqual(result.returncode, 0, output)
+        arguments = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertNotIn("--validation-runtime", arguments)
+
+    def test_uniform_hunter_runtime_takes_precedence_over_validation_runtime(self):
+        result, output, log_path = self.run_client(
+            "--time", "10",
+            "--bitrate-range", "100M-200M",
+            "--search-runtime", "20",
+            "--validation-runtime", "20",
+            "--uniform-trial-runtime", "30",
+            "--warmup-trial", "OFF",
+            "--warmup", "9",
+            "--cooldown", "1",
+        )
+        self.assertEqual(result.returncode, 0, output)
+        arguments = log_path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(arguments[arguments.index("--validation-runtime") + 1], "20")
+        self.assertEqual(arguments[arguments.index("--uniform-trial-runtime") + 1], "30")
