@@ -70,8 +70,8 @@ class WindowParameterTests(unittest.TestCase):
                 self.assertIn("omit cannot be combined with warmup or cooldown", output)
                 self.assertFalse(log_path.exists(), "iperf3 should not be invoked")
 
-    def test_ambiguous_passthru_short_option_clusters_are_rejected_with_windows(self):
-        for passthru in ("-NO2", "--time=20,-Nt,5"):
+    def test_ambiguous_passthru_options_are_rejected_with_windows(self):
+        for passthru in ("-NO2", "--time=20,-Nt,5", "--om=2", "--om,2", "--ti=5", "--ti,5"):
             with self.subTest(passthru=passthru):
                 result, output, log_path = self.run_client_with_real_passthru_parser(
                     "--time", "10",
@@ -81,7 +81,7 @@ class WindowParameterTests(unittest.TestCase):
                 )
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(
-                    "short-option clusters that may set time or omit are unsupported",
+                    "short-option clusters and long-option abbreviations that may set time or omit are unsupported",
                     output,
                 )
                 self.assertFalse(log_path.exists(), "iperf3 should not be invoked")

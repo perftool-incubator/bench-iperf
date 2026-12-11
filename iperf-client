@@ -368,9 +368,25 @@ get_passthru_omit() {
 get_ambiguous_passthru_option() {
     local passthru="$1"
     local option
+    local option_name
 
     passthru="${passthru//,/ }"
     for option in $passthru; do
+        if [[ "$option" == --* ]]; then
+            option_name="${option%%=*}"
+            option_name="${option_name#--}"
+            case "$option_name" in
+                time|omit)
+                    continue
+                    ;;
+                t|ti|tim|o|om|omi)
+                    echo "$option"
+                    return 0
+                    ;;
+            esac
+            continue
+        fi
+
         if [[ "$option" =~ ^-[^-].+ ]] && { [[ "$option" == *t* ]] || [[ "$option" == *O* ]]; }; then
             if [[ "$option" =~ ^-t[0-9]+$ ]] || [[ "$option" =~ ^-O[0-9]+$ ]]; then
                 continue
@@ -384,7 +400,7 @@ get_ambiguous_passthru_option() {
 
 if [ "$warmup" -ne 0 ] || [ "$cooldown" -ne 0 ]; then
     if ambiguous_passthru_option=$(get_ambiguous_passthru_option "$pt_opts"); then
-        exit_error "ambiguous passthru option '${ambiguous_passthru_option}': short-option clusters that may set time or omit are unsupported with warmup or cooldown"
+        exit_error "ambiguous passthru option '${ambiguous_passthru_option}': short-option clusters and long-option abbreviations that may set time or omit are unsupported with warmup or cooldown"
     fi
 fi
 
