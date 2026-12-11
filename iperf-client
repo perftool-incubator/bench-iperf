@@ -48,11 +48,13 @@ ipv="4"
 bitrate_range=
 max_loss_pct=0
 omit=0
+warmup=0
+cooldown=0
 num_peers=0
 nthreads=1
 
 echo "opts before: $@"
-longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:,hunter-warmup-time:,hunter-max-retries:,hunter-trial-gap:,hunter-granularity:,hunter-rate-tolerance:,hunter-runtime-tolerance:,hunter-min-rate:,hunter-max-rate:,hunter-no-warmup:,hunter-netdev:,hunter-ethtool-stats:,sniff-runtime:,search-runtime:,validation-runtime:,uniform-trial-runtime:,warmup-trial:,warmup-trial-runtime:,search-granularity:,min-rate:,max-rate:,max-retries:,trial-gap:,rate-tolerance:,runtime-tolerance:,rate-tolerance-failure:,disable-upward-search:,repeat-final-validation:"
+longopts="ipv:,ifname:,protocol:,length:,remotehost:,time:,bitrate:,cpu-pin:,passthru:,bitrate-range:,max-loss-pct:,omit:,warmup:,cooldown:,num-peers:,nthreads:,hunt-probe-time:,hunt-confirm-attempts:,gsro:,udp-fanout:,fanout-affinity:,gso:,gro:,rx-affinity:,hunter-warmup-time:,hunter-max-retries:,hunter-trial-gap:,hunter-granularity:,hunter-rate-tolerance:,hunter-runtime-tolerance:,hunter-min-rate:,hunter-max-rate:,hunter-no-warmup:,hunter-netdev:,hunter-ethtool-stats:,sniff-runtime:,search-runtime:,validation-runtime:,uniform-trial-runtime:,warmup-trial:,warmup-trial-runtime:,search-granularity:,min-rate:,max-rate:,max-retries:,trial-gap:,rate-tolerance:,runtime-tolerance:,rate-tolerance-failure:,disable-upward-search:,repeat-final-validation:"
 opts=$(getopt -q -o "" --longoptions "$longopts" -n "getopt.sh" -- "$@");
 if [ $? -ne 0 ]; then
     exit_error "Unrecognized option specified"
@@ -168,6 +170,18 @@ while true; do
             shift;
             omit=$1
             echo "omit=$omit"
+            shift
+            ;;
+        --warmup)   # preserve the first N seconds as a CDM warmup period
+            shift;
+            warmup=$1
+            echo "warmup=$warmup"
+            shift
+            ;;
+        --cooldown) # preserve the last N seconds as a CDM cooldown period
+            shift;
+            cooldown=$1
+            echo "cooldown=$cooldown"
             shift
             ;;
         --num-peers)     # number of siblings for IRQ pinning
@@ -300,6 +314,165 @@ while true; do
             exit_error "Invalid option: $1"
     esac
 done
+
+[[ "$time" =~ ^[0-9]+$ ]] || exit_error "invalid time value '${time}': expected a positive integer"
+(( 10#$time > 0 )) || exit_error "invalid time value '${time}': expected a positive integer"
+time=$((10#$time))
+[[ "$omit" =~ ^[0-9]+$ ]] || exit_error "invalid omit value '${omit}': expected a non-negative integer"
+[[ "$warmup" =~ ^[0-9]+$ ]] || exit_error "invalid warmup value '${warmup}': expected a non-negative integer"
+[[ "$cooldown" =~ ^[0-9]+$ ]] || exit_error "invalid cooldown value '${cooldown}': expected a non-negative integer"
+
+get_passthru_omit() {
+    local passthru="$1"
+    local value=""
+    local expect_value=0
+    local option
+
+    passthru="${passthru//,/ }"
+    for option in $passthru; do
+        if (( expect_value )); then
+            if [[ "$option" =~ ^[0-9]+$ ]]; then
+                value="$option"
+            else
+                return 2
+            fi
+            expect_value=0
+            continue
+        fi
+
+        case "$option" in
+            --omit|-O)
+                expect_value=1
+                ;;
+            -O[0-9]*)
+                value="${option#-O}"
+                if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+                    return 2
+                fi
+                ;;
+            --omit=*)
+                value="${option#--omit=}"
+                if ! [[ "$value" =~ ^[0-9]+$ ]]; then
+                    return 2
+                fi
+                ;;
+        esac
+    done
+
+    if (( expect_value )) || [[ -z "$value" ]]; then
+        return 1
+    fi
+    echo "$value"
+}
+
+get_ambiguous_passthru_option() {
+    local passthru="$1"
+    local option
+    local option_name
+
+    passthru="${passthru//,/ }"
+    for option in $passthru; do
+        if [[ "$option" == --* ]]; then
+            option_name="${option%%=*}"
+            option_name="${option_name#--}"
+            case "$option_name" in
+                time|omit)
+                    continue
+                    ;;
+                t|ti|tim|o|om|omi)
+                    echo "$option"
+                    return 0
+                    ;;
+            esac
+            continue
+        fi
+
+        if [[ "$option" =~ ^-[^-].+ ]] && { [[ "$option" == *t* ]] || [[ "$option" == *O* ]]; }; then
+            if [[ "$option" =~ ^-t[0-9]+$ ]] || [[ "$option" =~ ^-O[0-9]+$ ]]; then
+                continue
+            fi
+            echo "$option"
+            return 0
+        fi
+    done
+    return 1
+}
+
+if [ "$warmup" -ne 0 ] || [ "$cooldown" -ne 0 ]; then
+    if ambiguous_passthru_option=$(get_ambiguous_passthru_option "$pt_opts"); then
+        exit_error "ambiguous passthru option '${ambiguous_passthru_option}': short-option clusters and long-option abbreviations that may set time or omit are unsupported with warmup or cooldown"
+    fi
+fi
+
+effective_time=$time
+if passthru_time=$(iperf_get_passthru_time "$pt_opts"); then
+    effective_time=$passthru_time
+fi
+[[ "$effective_time" =~ ^[0-9]+$ ]] || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
+(( 10#$effective_time > 0 )) || exit_error "invalid effective time value '${effective_time}': expected a positive integer"
+effective_time=$((10#$effective_time))
+
+if [ -z "$bitrate_range" ] && (( 10#$warmup + 10#$cooldown >= 10#$effective_time )); then
+    exit_error "warmup ($((10#$warmup))s) plus cooldown ($((10#$cooldown))s) must be less than time (${effective_time}s)"
+fi
+passthru_omit=0
+passthru_omit_status=0
+passthru_omit_value=$(get_passthru_omit "$pt_opts") || passthru_omit_status=$?
+if [ "$passthru_omit_status" -eq 2 ]; then
+    exit_error "invalid passthru omit value: expected a non-negative integer"
+elif [ "$passthru_omit_status" -eq 0 ]; then
+    passthru_omit="$passthru_omit_value"
+fi
+
+if (( 10#$omit != 0 || 10#$passthru_omit != 0 )) && { [ "$warmup" -ne 0 ] || [ "$cooldown" -ne 0 ]; }; then
+    exit_error "omit cannot be combined with warmup or cooldown: omit discards transition samples"
+fi
+
+reject_short_hunter_runtime() {
+    local label=$1
+    local runtime=$2
+    local minimum
+
+    if ! awk -v runtime="$runtime" 'BEGIN { exit !(runtime > 0) }'; then
+        return
+    fi
+    if awk -v windows="$window_sum" -v runtime="$runtime" -v tolerance="$hunter_runtime_tolerance" '
+        BEGIN {
+            minimum = runtime * (1 - tolerance / 100)
+            exit !(windows >= minimum)
+        }
+    '; then
+        minimum=$(awk -v runtime="$runtime" -v tolerance="$hunter_runtime_tolerance" '
+            BEGIN { printf "%.3g", runtime * (1 - tolerance / 100) }
+        ')
+        exit_error "warmup ($((10#$warmup))s) plus cooldown ($((10#$cooldown))s) must be less than ${label} runtime (${runtime}s; ${minimum}s minimum at ${hunter_runtime_tolerance}% runtime tolerance)"
+    fi
+}
+
+window_sum=$((10#$warmup + 10#$cooldown))
+hunter_final_runtime=$(awk -v uniform="$uniform_trial_runtime" -v validation="$validation_runtime" -v search="$hunt_probe_time" '
+    BEGIN {
+        if (uniform > 0) {
+            print uniform
+        } else if (validation != "") {
+            print validation
+        } else {
+            print (search > 30 ? search : 30)
+        }
+    }
+')
+if [ -n "$bitrate_range" ] && (( window_sum > 0 )); then
+    reject_short_hunter_runtime "sniff trial" "$sniff_runtime"
+    if awk -v runtime="$uniform_trial_runtime" 'BEGIN { exit !(runtime > 0) }'; then
+        reject_short_hunter_runtime "uniform hunter trial" "$uniform_trial_runtime"
+    else
+        reject_short_hunter_runtime "search trial" "$hunt_probe_time"
+        reject_short_hunter_runtime "final-validation trial" "$hunter_final_runtime"
+    fi
+    if [ "$hunter_no_warmup" -ne 1 ]; then
+        reject_short_hunter_runtime "hunter warmup trial" "$hunter_warmup_time"
+    fi
+fi
 
 if [ "$gsro" != "true" ] && [ "$gsro" != "false" ]; then
     exit_error "invalid gsro value '${gsro}': expected true or false"
@@ -580,7 +753,6 @@ if [ "$bitrate_range" != "" ]; then
         --max-loss-pct "$max_loss_pct"
         --sniff-runtime "$sniff_runtime"
         --search-runtime "$hunt_probe_time"
-        --validation-runtime "${validation_runtime:-${passthru_time:-$time}}"
         --uniform-trial-runtime "$uniform_trial_runtime"
         --final-validation-passes "$hunt_confirm_attempts"
         --warmup-trial-runtime "$hunter_warmup_time"
@@ -591,6 +763,9 @@ if [ "$bitrate_range" != "" ]; then
         --runtime-tolerance "$hunter_runtime_tolerance"
         --rate-tolerance-failure "$rate_tolerance_failure"
     )
+    if [ -n "$validation_runtime" ]; then
+        hunter_args+=(--validation-runtime "$validation_runtime")
+    fi
     [ -n "$hunter_min_rate" ] && hunter_args+=(--min-rate "$hunter_min_rate")
     [ -n "$hunter_max_rate" ] && hunter_args+=(--max-rate "$hunter_max_rate")
     [ "$hunter_no_warmup" == "1" ] && hunter_args+=(--no-warmup)

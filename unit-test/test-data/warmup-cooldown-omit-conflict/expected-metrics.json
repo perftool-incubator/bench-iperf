@@ -1,0 +1,8 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": [],
+  "should_fail": true,
+  "expected_error": "omit cannot be combined with warmup or cooldown: omit discards transition samples",
+  "extra_args": ["--time=5", "--warmup=1", "--cooldown=1", "--omit=1"],
+  "description": "Omit cannot be combined with a preserved warmup or cooldown period"
+}

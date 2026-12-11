@@ -1,0 +1,8 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": ["tx-Gbps", "tx-retry/sec"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {"warmup": 2, "measurement": 8, "cooldown": 2},
+  "extra_args": ["--time=5", "--warmup=1", "--cooldown=1"],
+  "description": "Boundary-straddling intervals remain in the measurement period"
+}

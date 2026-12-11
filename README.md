@@ -208,7 +208,7 @@ hunt.
 | `warmup-trial-runtime` | 10 | warmup duration in seconds |
 | `sniff-runtime` | 0 | optional short trial before each search trial, in seconds |
 | `search-runtime` | 8 | search trial duration in seconds |
-| `validation-runtime` | `time` | final validation duration in seconds |
+| `validation-runtime` | `max(search-runtime, 30)` | final validation duration in seconds |
 | `uniform-trial-runtime` | 0 | use one duration for search and validation when nonzero |
 | `search-granularity` | 1 | percent used to test convergence and step down after a failure |
 | `min-rate` | range low | nonzero floor that must pass preflight, in bits/sec with optional K/M/G/T suffix. Zero uses the range low |
@@ -396,6 +396,67 @@ Hunter mode does **not** support multiple parallel streams. With `nthreads > 1`
 columns the drop analyzer parses, so the search misreads loss. Keep
 `nthreads=1` (the default) when hunting; to raise the generator ceiling, use a
 larger `--length` or scale out with multiple pod pairs instead.
+
+### Warm-up and Cool-down Periods
+
+Set `warmup` and `cooldown` to preserve transition intervals as explicit CDM
+periods while keeping the default reported result focused on the stable middle
+window. Both are non-negative integer seconds and default to `0`.
+
+| Arg | Default | Purpose |
+|-----|---------|---------|
+| `warmup` | 0 | first seconds of the run, emitted as the `warmup` period |
+| `cooldown` | 0 | final seconds of the run, emitted as the `cooldown` period |
+
+In a Rickshaw parameter list, keep `time` scoped to the client but scope both
+window options to all roles:
+
+```json
+{
+  "params": [
+    { "arg": "time", "vals": ["30"], "role": "client" },
+    { "arg": "warmup", "vals": ["2"], "role": "all" },
+    { "arg": "cooldown", "vals": ["1"], "role": "all" }
+  ]
+}
+```
+
+The server ignores the two endpoint options when starting `iperf3`, but its
+post-processor needs them to classify the same client-defined windows.
+
+The windows partition the existing run duration; they do not extend it. The
+post-processor classifies each whole iperf interval by its own bounds:
+
+- `interval_end <= warmup` → `warmup`
+- `interval_start >= effective duration - cooldown` → `cooldown`
+- every other interval, including an interval that straddles a boundary →
+  `measurement`
+
+The selected result keeps `measurement` as `primary-period`, so default CDM
+queries use only the middle window while the transition periods remain
+available for explicit inspection. With both values at zero, output is exactly
+the previous single-period format.
+
+Each trial's effective duration comes from its positive `hunter.json` runtime,
+then from the largest interval end in its client output, then from its
+timestamp span, then from its positive requested hunter runtime. The explicit
+`time` or `passthru` duration is the final fallback. The selected trial emits `warmup`,
+`measurement`, and `cooldown`; diagnostic trials emit `hunt-trial-N-warmup`,
+`hunt-trial-N-measurement`, and `hunt-trial-N-cooldown`. A period is omitted
+when it is a warmup or cooldown window that is zero or contains no interval.
+The measurement period retains the existing zero-sample fallback.
+
+Hunter trials classified as `retry` are excluded from window validation and CDM
+period output. Passing and failing diagnostic trials remain included.
+
+`warmup` and `cooldown` are mutually exclusive with a nonzero explicit or
+passthru `omit`. Iperf's `--omit` marks its first intervals as omitted and the
+post-processor discards those rows, so it cannot preserve the same samples as a
+CDM warm-up period.
+The client and post-processor both enforce `warmup + cooldown` against the
+effective duration, including each non-retry hunter trial's recorded runtime.
+In hunter mode, the client also checks the sum against every enabled trial
+runtime before starting the hunt, using the runtime-tolerance-adjusted minimum.
 
 ### Multi-Process with IRQ Load Sharing (SR-IOV)
 

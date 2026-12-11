@@ -267,12 +267,22 @@ post-processor splits each numbered server test and pairs it with client trial
 
 ### Periods and metric files
 
-Every trial is emitted as a CDM period:
+Each trial emits one or more CDM periods:
 
-- The selected primary trial is named `measurement` and uses metric file prefix
-  `metric-data-0`.
-- Every other trial is named `hunt-trial-N` and uses a matching metric file
-  prefix.
+- With zero windows, every trial emits one period. The selected primary trial
+  is named `measurement` and uses metric file prefix `metric-data-0`; every
+  other trial is named `hunt-trial-N` and uses a matching prefix.
+- With nonzero windows, each trial can emit up to three periods, ordered as
+  `warmup`, `measurement`, and `cooldown`. The selected trial uses those names
+  directly; diagnostic trials prefix each name with `hunt-trial-N-`.
+- The selected measurement always uses `metric-data-0`. Other selected-window
+  prefixes are `metric-data-warmup` and `metric-data-cooldown`. Diagnostic
+  prefixes are `metric-data-hunt-trial-N-warmup`,
+  `metric-data-hunt-trial-N-measurement`, and
+  `metric-data-hunt-trial-N-cooldown`.
+- A warmup or cooldown period is omitted when its window is zero or contains no
+  samples. Measurement retains the post-processor's existing zero-sample
+  fallback when an otherwise valid trial contains no measurable interval.
 - `post-process-data.json` lists the periods in trial order.
 - System metrics collected during the run can be queried against any hunt
   period.
@@ -286,13 +296,21 @@ Every trial is emitted as a CDM period:
 │   └── postprocess/
 │       ├── client-trial-N.txt
 │       ├── metric-data-0.{json,csv}.xz
-│       └── metric-data-hunt-trial-N.{json,csv}.xz
+│       ├── metric-data-warmup.{json,csv}.xz
+│       ├── metric-data-cooldown.{json,csv}.xz
+│       ├── metric-data-hunt-trial-N-warmup.{json,csv}.xz
+│       ├── metric-data-hunt-trial-N-measurement.{json,csv}.xz
+│       └── metric-data-hunt-trial-N-cooldown.{json,csv}.xz
 └── server/1/
     ├── iperf-server-result.txt
     └── postprocess/
         ├── server-test-N.txt
         ├── metric-data-0.{json,csv}.xz
-        └── metric-data-hunt-trial-N.{json,csv}.xz
+        ├── metric-data-warmup.{json,csv}.xz
+        ├── metric-data-cooldown.{json,csv}.xz
+        ├── metric-data-hunt-trial-N-warmup.{json,csv}.xz
+        ├── metric-data-hunt-trial-N-measurement.{json,csv}.xz
+        └── metric-data-hunt-trial-N-cooldown.{json,csv}.xz
 ```
 ## Metric Types Collected
 
@@ -633,17 +651,23 @@ if line == "Server output:":
 
 **Why**: Prevent double-counting metrics. Server data processed separately from server-result.txt.
 
-### Issue 5: Omitted Samples Inclusion
+### Issue 5: Omitted Samples Handling
 
 **Symptom**: More samples than expected, metrics include warm-up period
 
 **Detection** (lines 247-248):
 ```python
 if "omitted" in line:
+    if warmup != 0 or cooldown != 0:
+        print("ERROR: omit cannot be combined with warmup or cooldown: omit discards transition samples")
+        sys.exit(1)
     continue
 ```
 
-**Why**: iperf uses `--omit N` to exclude first N seconds from statistics. Lines marked `(omitted)` should not generate metrics.
+**Why**: iperf uses `--omit N` to exclude first N seconds from statistics. Lines
+marked `(omitted)` are skipped for zero-window compatibility. When preserved
+warmup or cooldown windows are enabled, omitted rows are rejected instead
+because iperf has already discarded the transition samples those periods need.
 
 ## Testing Guidelines
 

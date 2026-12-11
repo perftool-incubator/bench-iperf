@@ -1,0 +1,8 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": ["tx-Gbps", "tx-retry/sec"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {"warmup": 4, "measurement": 4, "cooldown": 2},
+  "extra_args": ["--time=10", "--passthru=--time,5", "--warmup=2", "--cooldown=1"],
+  "description": "A passthru time override, not the nominal time parameter, defines the partition duration"
+}

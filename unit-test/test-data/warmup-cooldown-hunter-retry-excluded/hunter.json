@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "status": "success",
+  "selected_trial_number": 2,
+  "selected_rate": 1400000000,
+  "selection_reason": "test fixture",
+  "trials": [
+    {
+      "number": 1,
+      "requested_runtime": 20,
+      "runtime": null,
+      "classification": "retry"
+    },
+    {
+      "number": 2,
+      "requested_runtime": 30,
+      "runtime": 30,
+      "classification": "pass"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "protocol": "udp",
+  "expected_metrics": ["tx-Gbps"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {
+    "warmup": 8,
+    "measurement": 21,
+    "cooldown": 1
+  },
+  "extra_args": [
+    "--bitrate-range=100M-200M",
+    "--time=30",
+    "--warmup=8",
+    "--cooldown=1"
+  ],
+  "description": "Retry-classified hunter trials are excluded from window validation and CDM output"
+}

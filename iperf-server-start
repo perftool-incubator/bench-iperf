@@ -23,7 +23,7 @@ rx_affinity=""
 gro=false
 gso=false
 
-longopts="ipv:,ifname:,cpu-pin:,bitrate:,passthru:,num-peers:,protocol:,bitrate-range:,omit:,nthreads:,gsro:,rx-affinity:,gro:,gso:"
+longopts="ipv:,ifname:,cpu-pin:,bitrate:,passthru:,num-peers:,protocol:,bitrate-range:,omit:,warmup:,cooldown:,nthreads:,gsro:,rx-affinity:,gro:,gso:"
 opts=$(getopt -q -o "" --longoptions "$longopts" -n "getopt.sh" -- "$@");
 if [ $? -ne 0 ]; then
     exit_error  "Unrecognized option specified"
@@ -50,7 +50,7 @@ while true; do
             echo "ifname=$ifname"
             shift
             ;;
-        --length|--remotehost|--time|--bitrate|--nthreads)
+        --length|--remotehost|--time|--bitrate|--nthreads|--warmup|--cooldown)
             # iperf3 server has no -P flag of its own -- it just services
             # however many streams the client opens with --parallel
             shift;

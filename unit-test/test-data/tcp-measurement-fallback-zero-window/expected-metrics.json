@@ -1,0 +1,12 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": ["tx-Gbps"],
+  "expected_periods": ["measurement"],
+  "expected_period_sample_counts": {"measurement": 1},
+  "expected_period_sample_bounds": {
+    "measurement": [1700000000000, 1700000025000]
+  },
+  "expected_primary_metric": "tx-Gbps",
+  "extra_args": ["--time=30"],
+  "description": "Zero-window fallback samples use the actual trial bounds rather than nominal duration"
+}

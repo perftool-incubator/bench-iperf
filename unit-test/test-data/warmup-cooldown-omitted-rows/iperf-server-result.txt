@@ -1,0 +1,5 @@
+Server listening on 30002 (test #1)
+------------------------------------------------------------
+Accepted connection from 127.0.0.1, port 40000
+[ ID] Interval           Transfer     Bitrate
+[  5]   0.00-1.00   sec  1 MBytes  1000 Kbits/sec                  (omitted)

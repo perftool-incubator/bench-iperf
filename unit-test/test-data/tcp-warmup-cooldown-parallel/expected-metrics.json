@@ -1,0 +1,10 @@
+{
+  "protocol": "tcp",
+  "role": "client",
+  "expected_metrics": ["tx-Gbps", "tx-retry/sec"],
+  "expected_periods": ["warmup", "measurement", "cooldown"],
+  "expected_period_sample_counts": {"warmup": 8, "measurement": 8, "cooldown": 8},
+  "expected_stream_count": 4,
+  "extra_args": ["--time=3", "--warmup=1", "--cooldown=1"],
+  "description": "Per-stream breakouts remain intact when intervals are assigned to warmup, measurement, and cooldown"
+}

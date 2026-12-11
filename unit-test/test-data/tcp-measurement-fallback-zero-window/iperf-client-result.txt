@@ -1,0 +1,5 @@
+BEGIN-TS-0 1700000000.000000000
+Connecting to host 127.0.0.1, port 30002
+[  5] local 127.0.0.1 port 40000 connected to 127.0.0.1 port 30002
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+END-TS-0 1700000025.000000000

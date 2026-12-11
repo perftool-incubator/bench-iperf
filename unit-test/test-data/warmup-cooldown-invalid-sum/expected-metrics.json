@@ -1,0 +1,8 @@
+{
+  "protocol": "tcp",
+  "expected_metrics": [],
+  "should_fail": true,
+  "expected_error": "warmup (3s) plus cooldown (3s) must be less than time (5s)",
+  "extra_args": ["--time=5", "--warmup=3", "--cooldown=3"],
+  "description": "Warmup plus cooldown must be less than the effective run time"
+}

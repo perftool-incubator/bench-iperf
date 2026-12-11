@@ -1,0 +1,22 @@
+{
+  "protocol": "udp",
+  "expected_metrics": ["tx-Gbps"],
+  "expected_periods": [
+    "hunt-trial-1-warmup",
+    "hunt-trial-1-measurement",
+    "hunt-trial-1-cooldown",
+    "warmup",
+    "measurement",
+    "cooldown"
+  ],
+  "expected_period_sample_counts": {
+    "hunt-trial-1-warmup": 1,
+    "hunt-trial-1-measurement": 1,
+    "hunt-trial-1-cooldown": 1,
+    "warmup": 1,
+    "measurement": 3,
+    "cooldown": 1
+  },
+  "extra_args": ["--bitrate-range=100M-200M", "--warmup=1", "--cooldown=1"],
+  "description": "Hunter trials use their recorded runtimes and preserve prefixed diagnostic periods"
+}
